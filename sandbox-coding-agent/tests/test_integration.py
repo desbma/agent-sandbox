@@ -45,6 +45,8 @@ SYS_CPU_ONLINE = Path("/sys/devices/system/cpu/online")
 PACMAN_DB_DIR = Path("/var/lib/pacman")
 # sandbox path of the host hax state dir under an auth profile
 HAX_PROFILE_STATE_DIR = Path("/run/sandbox-coding-agent/hax-state")
+# sandbox path of the host codex credentials dir under an auth profile
+CODEX_PROFILE_STATE_DIR = Path("/run/sandbox-coding-agent/codex-state")
 # the port the launcher forwards to agent-proxy (its PROXY_PORT constant)
 PROXY_PORT = 8085
 # the sandbox ports the launcher forwards from host loopback (its FORWARDED_PORTS constant)
@@ -1246,7 +1248,7 @@ class AgentSpecificTests(SandboxTestCase):
     def test_auth_profile_of_codex_holds_it_back_until_its_login(self) -> None:
         """Hold codex back until its own login command has filled the selected profile."""
         credentials = self.fixture.config_home / "codex/auth.json"
-        profile = self.fixture.config_home / "codex/auth-pro.json"
+        profile = self.fixture.config_home / "codex/auth.d/auth-pro.json"
         sandbox_credentials = self.fixture.home / ".codex/auth.json"
 
         logged_out = self.run_launcher(
@@ -1260,7 +1262,12 @@ class AgentSpecificTests(SandboxTestCase):
         login = self.run_launcher(
             [
                 Op("credentials", OpKind.READ, sandbox_credentials),
-                Op("login", OpKind.WRITE, sandbox_credentials),
+                # codex stages its credentials beside the file the link chain resolves to
+                Op(
+                    "login",
+                    OpKind.RENAME_OVER,
+                    CODEX_PROFILE_STATE_DIR / "auth-pro.json",
+                ),
             ],
             agent="codex",
             agent_args=["login"],
@@ -1271,8 +1278,9 @@ class AgentSpecificTests(SandboxTestCase):
         self.assertEqual(json.loads(login.stdout), {"credentials": "{}", "login": "ok"})
         # the login the message asks for must reach the profile, not the default account
         self.assertEqual(profile.read_text(), "canary")
-        # bwrap creates the missing mount point in the host config directory
-        self.assertEqual(credentials.read_text(), "")
+        # the default account stays a link to credentials no login has written yet
+        self.assertEqual(credentials.readlink(), Path("auth.d/auth.json"))
+        self.assertFalse(credentials.exists())
 
         profile.write_text('{"OPENAI_API_KEY": "fixture-api-key"}')
         logged_in = self.run_launcher(
@@ -1384,6 +1392,23 @@ class AgentSpecificTests(SandboxTestCase):
         self.assertEqual(report["write"], "ok")
         self.assertEqual(
             (self.fixture.config_home / "codex/config.toml").read_text(), "canary"
+        )
+
+    def test_codex_credentials_replaced_through_their_link(self) -> None:
+        """Persist the default codex credentials replaced in the dir their link points into."""
+        sandbox_home = self.fixture.home / ".codex"
+
+        report = self.run_probe(
+            [
+                Op("link", OpKind.READLINK, sandbox_home / "auth.json"),
+                Op("refresh", OpKind.RENAME_OVER, sandbox_home / "auth.d/auth.json"),
+            ],
+            agent="codex",
+        )
+
+        self.assertEqual(report, {"link": "auth.d/auth.json", "refresh": "ok"})
+        self.assertEqual(
+            (self.fixture.config_home / "codex/auth.d/auth.json").read_text(), "canary"
         )
 
     def test_codex_code_mode_host_stays_executable(self) -> None:

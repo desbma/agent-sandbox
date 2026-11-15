@@ -124,8 +124,8 @@ class LinkedCredentials:
     name: str
     # names of the other files and of the dirs the agent keeps in the state dir, the only
     # entries persisted under an auth profile
-    files: tuple[str, ...]
-    dirs: tuple[str, ...]
+    files: tuple[str, ...] = ()
+    dirs: tuple[str, ...] = ()
 
     @property
     def src(self) -> Path:
@@ -360,6 +360,30 @@ def linked_profile_spec(
         mounts=(*spec.mounts, *mounts),
         symlinks=(*spec.symlinks, *links),
     )
+
+
+def link_codex_auth(auth_dir: Path) -> None:
+    """Keep codex's credentials files in auth_dir, linking the default one from the codex home."""
+    home = auth_dir.parent
+    link = home / "auth.json"
+    target = Path(auth_dir.name) / link.name
+    try:
+        auth_dir.mkdir(parents=True)
+    except FileExistsError:
+        pass
+    else:
+        # only the launch creating the dir moves the files into it, leaving links to the
+        # check below
+        for file in list(home.glob("auth*.json")):
+            if not file.is_symlink():
+                file.rename(auth_dir / file.name)
+    # a logout deletes the link
+    with contextlib.suppress(FileExistsError):
+        link.symlink_to(target)
+    if not link.is_symlink() or (link.readlink() != target):
+        fatal_error(
+            f"Codex credentials {str(link)!r} are not a symlink to {str(target)!r}"
+        )
 
 
 def auth_profile_var(agent: str) -> str:
@@ -976,6 +1000,9 @@ HOME_TOOLS = [
 # content of an auth profile's files before its first use
 EMPTY_PROFILE_FILE = "{}"
 
+# host dir holding codex's credentials files
+CODEX_AUTH_DIR = XDG_CONFIG_HOME / "codex/auth.d"
+
 # supported agents, and everything to provision them with
 AGENTS: dict[str, AgentSpec] = {
     "amp": AgentSpec(
@@ -1040,10 +1067,10 @@ AGENTS: dict[str, AgentSpec] = {
     "codex": AgentSpec(
         agents_md=HOME / ".codex/AGENTS.md",
         session_dir=HOME / ".codex/sessions",
-        credentials=Mount(
-            XDG_CONFIG_HOME / "codex/auth.json",
-            MountKind.BIND_RW,
-            HOME / ".codex/auth.json",
+        # codex replaces its credentials by rename, which fails on a file bind mount
+        credentials=LinkedCredentials(
+            Mount(CODEX_AUTH_DIR, MountKind.BIND_RW, HOME / ".codex/auth.d"),
+            "auth.json",
         ),
         # codex rejects empty credentials instead of treating them as logged out
         login_args=("login",),
@@ -1217,12 +1244,13 @@ if __name__ == "__main__":
 
     # agents provisioned in the sandbox: the launched one and any installed always-on extra
     extras = resolve_extra_agents(AGENT)
-    agents = apply_auth_profiles(
-        {AGENT: AGENTS.get(AGENT, AgentSpec())}
-        | {name: AGENTS[name] for name in extras},
-        AGENT,
-        args[1:],
-    )
+    provisioned = {AGENT: AGENTS.get(AGENT, AgentSpec())} | {
+        name: AGENTS[name] for name in extras
+    }
+    if "codex" in provisioned:
+        # before the profile seeding, which would create the dir with nothing moved into it
+        link_codex_auth(CODEX_AUTH_DIR)
+    agents = apply_auth_profiles(provisioned, AGENT, args[1:])
     launched_spec = agents[AGENT]
 
     # dirs shared with the host, keyed on the project and shared across a jj repo's workspaces

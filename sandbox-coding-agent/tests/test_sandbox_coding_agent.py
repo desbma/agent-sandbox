@@ -522,10 +522,13 @@ class AuthProfilesTests(TempDirTestCase):
                     launcher.MountKind.BIND_RW,
                     FAKE_HOME / ".claude/.credentials.json",
                 ),
-                "codex": launcher.Mount(
-                    FAKE_CONFIG_HOME / "codex/auth.json",
-                    launcher.MountKind.BIND_RW,
-                    FAKE_HOME / ".codex/auth.json",
+                "codex": launcher.LinkedCredentials(
+                    launcher.Mount(
+                        FAKE_CONFIG_HOME / "codex/auth.d",
+                        launcher.MountKind.BIND_RW,
+                        FAKE_HOME / ".codex/auth.d",
+                    ),
+                    "auth.json",
                 ),
                 "hax": launcher.LinkedCredentials(
                     launcher.Mount(
@@ -878,6 +881,134 @@ class AuthProfilesTests(TempDirTestCase):
         self.assertEqual(
             (self.state_dir / "auth.json").read_text(), '{"token": "default"}'
         )
+
+    def test_links_codex_profile_credentials_from_a_tmpfs(self) -> None:
+        """Expose a codex profile's credentials through a link into the moved auth dir."""
+        auth_dir = FAKE_CONFIG_HOME / "codex/auth.d"
+        self.addCleanup(shutil.rmtree, auth_dir.parent, ignore_errors=True)
+        sandbox_auth_dir = FAKE_HOME / ".codex/auth.d"
+        moved = Path("/run/sandbox-coding-agent/codex-state")
+        spec = launcher.AGENTS["codex"]
+
+        specs = self.resolve(
+            {"codex": spec},
+            launched_agent="codex",
+            launched_args=("login",),
+            codex="pro",
+        )
+
+        self.assertEqual(
+            specs,
+            {
+                "codex": dataclasses.replace(
+                    spec,
+                    mounts=(
+                        *spec.mounts,
+                        launcher.Mount(auth_dir, launcher.MountKind.BIND_RW, moved),
+                        launcher.Mount(sandbox_auth_dir, launcher.MountKind.TMPFS),
+                    ),
+                    symlinks=(
+                        *spec.symlinks,
+                        (moved / "auth-pro.json", sandbox_auth_dir / "auth.json"),
+                    ),
+                )
+            },
+        )
+        self.assertEqual((auth_dir / "auth-pro.json").read_text(), "{}")
+
+
+class LinkCodexAuthTests(TempDirTestCase):
+    """Tests of the host layout keeping codex's credentials in their own dir."""
+
+    def setUp(self) -> None:
+        """Place a codex home in a temporary directory, without creating it."""
+        self.home = self.make_temp_dir() / "codex"
+        self.auth_dir = self.home / "auth.d"
+        self.link = self.home / "auth.json"
+
+    def test_moves_credentials_into_a_new_auth_dir(self) -> None:
+        """Move every credentials file into the auth dir, and link the default one back."""
+        self.home.mkdir()
+        self.link.write_text('{"token": "default"}')
+        (self.home / "auth-pro.json").write_text('{"token": "pro"}')
+        (self.home / "config.toml").write_text("")
+
+        launcher.link_codex_auth(self.auth_dir)
+
+        self.assertEqual(
+            sorted(path.name for path in self.home.iterdir()),
+            ["auth.d", "auth.json", "config.toml"],
+        )
+        self.assertEqual(
+            sorted(path.name for path in self.auth_dir.iterdir()),
+            ["auth-pro.json", "auth.json"],
+        )
+        self.assertEqual(self.link.readlink(), Path("auth.d/auth.json"))
+        self.assertEqual(self.link.read_text(), '{"token": "default"}')
+        self.assertEqual(
+            (self.auth_dir / "auth-pro.json").read_text(), '{"token": "pro"}'
+        )
+
+    def test_lays_out_a_never_used_codex_home(self) -> None:
+        """Create the auth dir and a link the first login writes through."""
+        launcher.link_codex_auth(self.auth_dir)
+
+        self.assertEqual(list(self.auth_dir.iterdir()), [])
+        self.assertEqual(self.link.readlink(), Path("auth.d/auth.json"))
+
+    def test_moves_no_link_into_a_new_auth_dir(self) -> None:
+        """Leave in place the link a launch racing on the new auth dir created."""
+        self.home.mkdir()
+        self.link.symlink_to("auth.d/auth.json")
+
+        launcher.link_codex_auth(self.auth_dir)
+
+        self.assertEqual(list(self.auth_dir.iterdir()), [])
+        self.assertEqual(self.link.readlink(), Path("auth.d/auth.json"))
+
+    def test_recreates_the_link_a_logout_deleted(self) -> None:
+        """Link the default credentials back once a logout unlinked them."""
+        self.auth_dir.mkdir(parents=True)
+        (self.auth_dir / "auth.json").write_text('{"token": "default"}')
+
+        launcher.link_codex_auth(self.auth_dir)
+
+        self.assertEqual(self.link.readlink(), Path("auth.d/auth.json"))
+        self.assertEqual(self.link.read_text(), '{"token": "default"}')
+
+    def test_keeps_an_existing_link(self) -> None:
+        """Leave the layout of an earlier launch untouched."""
+        launcher.link_codex_auth(self.auth_dir)
+        link_inode = self.link.lstat().st_ino
+
+        launcher.link_codex_auth(self.auth_dir)
+
+        self.assertEqual(self.link.lstat().st_ino, link_inode)
+        self.assertEqual(self.link.readlink(), Path("auth.d/auth.json"))
+
+    def test_refuses_regular_credentials_beside_the_auth_dir(self) -> None:
+        """Fail on default credentials a login wrote in place of the link."""
+        self.auth_dir.mkdir(parents=True)
+        self.link.write_text('{"token": "other"}')
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+            launcher.link_codex_auth(self.auth_dir)
+
+        self.assertIn(str(self.link), stderr.getvalue())
+        self.assertEqual(self.link.read_text(), '{"token": "other"}')
+
+    def test_refuses_a_link_to_other_credentials(self) -> None:
+        """Fail on default credentials linked to another account's file."""
+        self.auth_dir.mkdir(parents=True)
+        self.link.symlink_to("auth.d/auth-pro.json")
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+            launcher.link_codex_auth(self.auth_dir)
+
+        self.assertIn(str(self.link), stderr.getvalue())
+        self.assertEqual(self.link.readlink(), Path("auth.d/auth-pro.json"))
 
 
 class MemfdDataTests(unittest.TestCase):

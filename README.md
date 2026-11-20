@@ -34,7 +34,7 @@ The sandbox and microVM scripts were preceded by experiments with different cont
 ### Features
 
 - Supported agents: [Amp](https://ampcode.com/), [Claude Code](https://claude.com/product/claude-code), [Codex CLI](https://developers.openai.com/codex/cli), [hax](https://usehax.dev/), [Pi](https://pi.dev/)
-- Startup overhead <80ms
+- Startup overhead <150ms
 - Unshares **all** namespaces (cgroup, IPC, mount, network, PID, user, UTS)
 - Builds a filesystem tailored for the agent:
   - shared read-write: the current directory, and per-project handoff, review and exchange directories
@@ -43,6 +43,7 @@ The sandbox and microVM scripts were preceded by experiments with different cont
   - shadowed by an empty tmpfs, with only an allowlist mounted back: `$HOME`, `/run`, `/tmp`..., and in scratch mode (launch directory under `/tmp`) each agent's session history
 - Gives the agent its own network through [pasta](https://passt.top/): outgoing connections are allowed except to the host's loopback, where only DNS and the optional [`agent-proxy`](#agent-proxy) are reachable, and the ports the agent listens on in 18000-18099 are reachable from the host's loopback
 - Exposes `/dev/kvm` and the host CPU topology
+- Caps the sandbox's RAM and swap usage, in a transient systemd scope
 - Injects a prompt describing the sandbox, appended to the global instructions
 - Auth profiles switching an agent to another account: `SANDBOX_AGENT_<AGENT>_AUTH=<profile>`
 - Quality of life: [Jujutsu](https://jj-vcs.github.io/jj/) support, secondary workspaces included, [XDG](https://specifications.freedesktop.org/basedir/latest/) agent directories, hax and Pi available as subagents, wrong launch directory detection, etc.
@@ -52,6 +53,7 @@ The sandbox and microVM scripts were preceded by experiments with different cont
 - [Bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`)
 - passt (`pasta`)
 - Python 3.13+
+- systemd 254+, with a user manager (`systemd-run --user`)
 
 ### Usage
 

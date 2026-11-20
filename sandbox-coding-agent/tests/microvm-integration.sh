@@ -19,6 +19,17 @@ debootstrap --variant=minbase --include=bubblewrap,ca-certificates,git,iproute2,
 # a pacman database stub, for the launcher's pacman support
 mkdir -p /debian/var/lib/pacman/local /debian/var/lib/pacman/sync
 touch /debian/var/lib/pacman/sync/core.db /debian/var/lib/pacman/sync/core.files
+# no systemd user manager runs in the Debian root: a systemd-run stub runs the command unscoped
+cat >/debian/usr/bin/systemd-run <<'STUB'
+#!/bin/sh
+while [ "$1" != -- ]
+do
+    shift
+done
+shift
+exec "$@"
+STUB
+chmod +x /debian/usr/bin/systemd-run
 chroot /debian /usr/sbin/useradd --uid "$(id -u user)" --create-home user
 # the Debian root resolves names through host loopback, as with systemd-resolved
 dnsmasq --listen-address=127.0.0.53 --bind-interfaces

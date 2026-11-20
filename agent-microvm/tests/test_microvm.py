@@ -1171,27 +1171,6 @@ class MicrovmCommandTests(unittest.TestCase):
         self.assertIn(f"Alpine Linux {release}", text)
         self.assertIn(agent_microvm.ALPINE_ARCH, text)
 
-    def test_defaults_to_host_cpu_count_and_memory_formula(self) -> None:
-        """Derive default guest resources from host resources."""
-        page_size = 4096
-        host_memory_mib = 64 * 1024
-        page_count = host_memory_mib * 1024 * 1024 // page_size
-
-        def fake_sysconf(name: str) -> int:
-            """Return fake sysconf values for host memory."""
-            return {"SC_PAGE_SIZE": page_size, "SC_PHYS_PAGES": page_count}[name]
-
-        with (
-            unittest.mock.patch.object(
-                agent_microvm.os, "sched_getaffinity", return_value=set(range(12))
-            ),
-            unittest.mock.patch.object(
-                agent_microvm.os, "sysconf", side_effect=fake_sysconf
-            ),
-        ):
-            self.assertEqual(agent_microvm.default_cpu_count(), 12)
-            self.assertEqual(agent_microvm.default_memory_mib(), 16 * 1024)
-
     def test_cpu_topology_qemu_smp_multiplies_out_cpu_count(self) -> None:
         """Render an -smp value whose cpus count is sockets*cores*threads."""
         topology = agent_microvm.CpuTopology(sockets=2, cores=8, threads=2)
@@ -1348,20 +1327,22 @@ class MicrovmCommandTests(unittest.TestCase):
 
         self.assertEqual(calls, [(100, {3}), (101, {2}), (102, {1}), (103, {0})])
 
-    def test_default_memory_has_eight_gib_floor(self) -> None:
-        """Use at least eight GiB of guest memory."""
+    def test_default_memory_is_half_the_sandbox_ram_cap(self) -> None:
+        """Size guest RAM at a quarter of host RAM, with a floor of 4 GiB or half of host RAM, whichever is lower."""
         page_size = 4096
-        host_memory_mib = 16 * 1024
-        page_count = host_memory_mib * 1024 * 1024 // page_size
+        # host memory: guest memory, in MiB
+        cases = {4096: 2048, 12288: 4096, 16384: 4096, 24576: 6144, 63488: 15872}
+        for host_memory_mib, guest_memory_mib in cases.items():
+            page_count = host_memory_mib * 1024 * 1024 // page_size
+            sysconf = {"SC_PAGE_SIZE": page_size, "SC_PHYS_PAGES": page_count}
 
-        def fake_sysconf(name: str) -> int:
-            """Return fake sysconf values for host memory."""
-            return {"SC_PAGE_SIZE": page_size, "SC_PHYS_PAGES": page_count}[name]
-
-        with unittest.mock.patch.object(
-            agent_microvm.os, "sysconf", side_effect=fake_sysconf
-        ):
-            self.assertEqual(agent_microvm.default_memory_mib(), 8 * 1024)
+            with (
+                self.subTest(host_memory_mib=host_memory_mib),
+                unittest.mock.patch.object(
+                    agent_microvm.os, "sysconf", side_effect=sysconf.__getitem__
+                ),
+            ):
+                self.assertEqual(agent_microvm.default_memory_mib(), guest_memory_mib)
 
     def test_main_runs_default_request_without_subcommand(self) -> None:
         """Run the default request when no command-line arguments are passed."""

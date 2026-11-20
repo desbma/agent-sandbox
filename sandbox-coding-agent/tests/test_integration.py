@@ -227,6 +227,11 @@ class SandboxTestCase(unittest.TestCase):
             self.fixture.tools_dir,
         ):
             directory.mkdir()
+        # the real systemd user manager socket, which systemd-run looks up under XDG_RUNTIME_DIR
+        (self.fixture.runtime_dir / "systemd").mkdir()
+        (self.fixture.runtime_dir / "systemd/private").symlink_to(
+            f"/run/user/{os.getuid()}/systemd/private"
+        )
         (self.fixture.config_home / "agents").mkdir()
         (self.fixture.config_home / "agents/AGENTS.md").write_text(BASE_INSTRUCTIONS)
         (self.fixture.config_home / "claude").mkdir()
@@ -1079,7 +1084,7 @@ class InstructionsTests(SandboxTestCase):
         self.assertNotIn('"exchange" directory', content)
         self.assertNotIn('"review" directory', content)
         self.assertNotIn('"handoff" directory', content)
-        self.assertEqual(list(self.fixture.runtime_dir.iterdir()), [])
+        self.assertFalse((self.fixture.runtime_dir / "agents").exists())
         self.assertFalse((self.fixture.state_home / "agents").exists())
 
     def test_unjail_tools_expose_xdg_open(self) -> None:
@@ -1914,14 +1919,15 @@ class LaunchPolicyTests(SandboxTestCase):
         self.assertEqual(report["editor"], True)
 
     def test_debug_mode_prints_sandbox_command(self) -> None:
-        """Print the assembled pasta and bwrap commands on stderr in debug mode."""
+        """Print the assembled pasta and scoped bwrap commands on stderr in debug mode."""
         result = self.run_launcher(
             agent="claude", extra_env={"SANDBOX_AGENT_DEBUG": "1"}
         )
 
         self.assertEqual(result.returncode, 0)
         self.assertTrue(result.stderr.startswith("pasta --config-net"))
-        self.assertIn("\nbwrap --unshare-all --share-net", result.stderr)
+        self.assertIn("\nsystemd-run --user --scope", result.stderr)
+        self.assertIn(" -- /usr/bin/bwrap --unshare-all --share-net", result.stderr)
         self.assertIn("--clearenv", result.stderr)
         self.assertIn("--die-with-parent", result.stderr)
 

@@ -25,6 +25,7 @@ FAKE_HOME = FIXTURE_ROOT / "home"
 FAKE_CONFIG_HOME = FIXTURE_ROOT / "config"
 FAKE_RUNTIME_DIR = FIXTURE_ROOT / "runtime"
 IMPORT_CWD = FIXTURE_ROOT / "cwd"
+BYTES_PER_GIB = 1024**3
 
 
 def load_launcher(
@@ -89,6 +90,7 @@ EMPTY_SANDBOX_FACTS = launcher.SandboxFacts(
     has_unjaild=False,
     has_proxy=False,
     jj_bin=None,
+    memory_caps=launcher.MemoryCaps(ram=8 * BYTES_PER_GIB, swap=0),
 )
 
 
@@ -1206,6 +1208,17 @@ class GenGlobalAgentsMdTests(unittest.TestCase):
         self.assertIn('"handoff" directory', with_bullet)
         self.assertNotIn('"handoff" directory', without_bullet)
 
+    def test_memory_caps_bullet(self) -> None:
+        """State the sandbox memory caps in GiB."""
+        caps = launcher.MemoryCaps(ram=63 * BYTES_PER_GIB // 2, swap=37 * BYTES_PER_GIB)
+
+        content = self.render(memory_caps=caps)
+
+        self.assertIn(
+            "- Sandbox memory is capped at 31.5 GiB of RAM and 37.0 GiB of swap,",
+            content,
+        )
+
     def test_shared_dir_bullets_order(self) -> None:
         """List the handoff directory first, then the review one, then the exchange one."""
         content = self.render(
@@ -1460,6 +1473,72 @@ class NetworkTests(unittest.TestCase):
             "-u none -T 53 -U 53 --no-map-gw --dns none"
         )
         self.assertEqual(launcher.PASTA_ARGS, expected.split())
+
+
+class MemoryCapsTests(unittest.TestCase):
+    """Tests of the sandbox memory caps derived from host memory."""
+
+    def test_caps(self) -> None:
+        """Cap RAM at half of host RAM, with a floor of 8 GiB or all of host RAM, whichever is lower, and swap at half of host swap."""
+        # (MemTotal, SwapTotal) in GiB: (RAM cap, swap cap) in GiB
+        cases = {
+            (4, 0): (4, 0),
+            (12, 2): (8, 1),
+            (16, 16): (8, 8),
+            (62, 74): (31, 37),
+        }
+        for (ram, swap), (ram_cap, swap_cap) in cases.items():
+            meminfo = (
+                f"MemTotal:       {ram * 1024**2} kB\n"
+                "MemFree:        1024 kB\n"
+                "HugePages_Total:       0\n"
+                f"SwapTotal:      {swap * 1024**2} kB\n"
+            )
+            with self.subTest(ram=ram, swap=swap):
+                self.assertEqual(
+                    launcher.memory_caps(meminfo),
+                    launcher.MemoryCaps(
+                        ram=ram_cap * BYTES_PER_GIB, swap=swap_cap * BYTES_PER_GIB
+                    ),
+                )
+
+
+class ScopedCommandTests(unittest.TestCase):
+    """Tests of the command starting bwrap in a transient systemd scope."""
+
+    def test_command(self) -> None:
+        """Run bwrap in a user scope holding the memory caps, its arguments passed verbatim."""
+        caps = launcher.MemoryCaps(ram=8 * BYTES_PER_GIB, swap=4 * BYTES_PER_GIB)
+
+        command = launcher.scoped_command(
+            ["/usr/bin/bwrap", "--setenv", "A", "$B", "--", "claude"], caps
+        )
+
+        self.assertEqual(
+            command,
+            [
+                "systemd-run",
+                "--user",
+                "--scope",
+                "--quiet",
+                "--collect",
+                "--expand-environment=no",
+                f"--description=claude sandbox in {launcher.CWD}",
+                "-p",
+                f"MemoryMax={8 * BYTES_PER_GIB}",
+                "-p",
+                f"MemorySwapMax={4 * BYTES_PER_GIB}",
+                "-p",
+                "OOMPolicy=continue",
+                "--",
+                "/usr/bin/bwrap",
+                "--setenv",
+                "A",
+                "$B",
+                "--",
+                "claude",
+            ],
+        )
 
 
 class ToolPathsTests(TempDirTestCase):

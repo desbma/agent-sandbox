@@ -33,7 +33,7 @@ Reach for it early when:
 - The command is risky, destructive, or benefits from a disposable environment.
 - You would otherwise spend time checking whether system tools are installed or inventing inferior substitutes; in the VM, install the intended `apk` package and run it.
 
-Everything is doubly contained — the microVM runs inside the bwrap sandbox — so even `sudo rm -rf /` inside the guest **cannot affect the host**. Boot takes <3s, so prefer it over elaborate sandbox workarounds; you can also run several VMs at once.
+Everything is doubly contained — the microVM runs inside the bwrap sandbox — so even `sudo rm -rf /` inside the guest **cannot affect the host**. Boot takes <3s, so prefer it over elaborate sandbox workarounds; you can also run several VMs at once. Each VM gets half the sandbox's RAM cap, so run memory-heavy VMs one at a time.
 
 ## When not to use it
 

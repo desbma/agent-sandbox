@@ -1,6 +1,7 @@
 """Boot real microVMs to exercise networking, package install, and shares."""
 
 import concurrent.futures
+import dataclasses
 import importlib.machinery
 import importlib.util
 import os
@@ -57,6 +58,25 @@ def run_guest(
         text=True,
         timeout=timeout,
     )
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class GuestOutcome:
+    """Exit status and launcher stderr of a guest run."""
+
+    # None when the run timed out
+    returncode: int | None
+    stderr: str
+
+
+def run_guest_outcome(command: Sequence[str], timeout: float) -> GuestOutcome:
+    """Boot a throwaway VM, run command in the guest, and return its outcome, timeout included."""
+    try:
+        result = run_guest(command, timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        # None when nothing reached stderr before the timeout
+        return GuestOutcome(None, (error.stderr or b"").decode())
+    return GuestOutcome(result.returncode, result.stderr)
 
 
 def parse_cpu_range_list(spec: str) -> set[int]:
@@ -255,12 +275,13 @@ class MicrovmIntegrationTests(unittest.TestCase):
         timeout = GUEST_RUN_TIMEOUT_SECONDS + PEER_WAIT_TIMEOUT_SECONDS
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(commands)) as pool:
             futures = [
-                pool.submit(run_guest, command, timeout=timeout) for command in commands
+                pool.submit(run_guest_outcome, command, timeout) for command in commands
             ]
-            results = [future.result() for future in futures]
+            outcomes = [future.result() for future in futures]
 
-        for result in results:
-            self.assertEqual(result.returncode, 0)
+        for outcome in outcomes:
+            with self.subTest(stderr=outcome.stderr):
+                self.assertEqual(outcome.returncode, 0)
 
 
 if __name__ == "__main__":

@@ -158,12 +158,13 @@ class AgentSpec:
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
-class RepoInfo:
-    """VCS layout of the launch directory, resolved with a single jj or git query."""
+class LaunchRoots:
+    """Project roots of the launch directory."""
 
+    # enclosing jj workspace root or git toplevel, falling back to the launch dir
     root: Path
-    jj_default_ws_root: Path | None
-    jj_workspace_roots: tuple[Path, ...] | None
+    # workspace holding the jj repo store, or None when no jj workspace is detected
+    jj_store_holder: Path | None
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -198,11 +199,21 @@ def resolve_jj() -> str | None:
     return shutil.which("jj", path=path)
 
 
-def run_capture(cmd: collections.abc.Sequence[str]) -> str | None:
-    """Run a command and return its standard output, or None if it fails."""
+def jj_store_holder(ws_root: Path) -> Path:
+    """Return the root of the workspace holding the jj repo store that ws_root uses."""
+    repo = ws_root / ".jj/repo"
+    # a workspace sharing another's store has a file there, holding the store path
+    if not repo.is_dir():
+        repo = repo.parent / repo.read_text()
+    return repo.resolve(strict=True).parent.parent
+
+
+def git_toplevel(cwd: Path) -> Path | None:
+    """Return the git toplevel containing cwd, or None outside a git repo."""
     try:
         proc = subprocess.run(
-            cmd,
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=cwd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -211,92 +222,21 @@ def run_capture(cmd: collections.abc.Sequence[str]) -> str | None:
         )
     except (OSError, subprocess.CalledProcessError):
         return None
-    return proc.stdout
+    return Path(proc.stdout.strip())
 
 
-def jj_workspaces() -> dict[str, Path] | None:
-    """Map each workspace name of the jj repo at the cwd to its root, or None outside jj."""
-    if JJ_BIN is None:
-        return None
-    out = run_capture(
-        [
-            JJ_BIN,
-            "--ignore-working-copy",
-            "workspace",
-            "list",
-            "-T",
-            'name ++ "\t" ++ root ++ "\n"',
-        ],
-    )
-    if out is None:
-        return None
-    # jj before 0.46 lists a workspace deleted without being forgotten with an empty root
-    return {
-        name: Path(root)
-        for name, root in (line.split("\t", 1) for line in out.splitlines())
-        if root
-    }
+def query_launch_roots(cwd: Path) -> LaunchRoots:
+    """Resolve the project roots of cwd."""
+    if JJ_BIN is not None:
+        for root in (cwd, *cwd.parents):
+            if (root / ".jj").is_dir():
+                return LaunchRoots(root, jj_store_holder(root))
+    return LaunchRoots(git_toplevel(cwd) or cwd, None)
 
 
-def git_toplevel() -> Path | None:
-    """Return the git toplevel containing the cwd, or None outside a git repo."""
-    out = run_capture(["git", "rev-parse", "--show-toplevel"])
-    if out is None:
-        return None
-    return Path(out.strip())
-
-
-def query_repo_info(cwd: Path) -> RepoInfo | None:
-    """Resolve the VCS layout of cwd from a single jj or git query, or None outside any repo."""
-    workspaces = jj_workspaces()
-    if workspaces is not None:
-        roots = tuple(workspaces.values())
-        default = workspaces.get("default")
-        current = max(
-            (root for root in roots if cwd.is_relative_to(root)),
-            key=lambda root: len(root.parts),
-            default=cwd,
-        )
-        return RepoInfo(current, default, roots)
-    git_root = git_toplevel()
-    if git_root is not None:
-        return RepoInfo(git_root, None, None)
-    return None
-
-
-def shared_workspace_root(cwd: Path, ws_roots: collections.abc.Sequence[Path]) -> Path:
-    """Return the directory shared by a repo's workspace roots, or cwd if none or too scattered."""
-    if not ws_roots:
-        return cwd
-    names = [str(root) for root in ws_roots]
-    bare = min(names, key=len)
-    # flat siblings such as proj and proj-ws1 share the bare project dir their names extend
-    if all(name.startswith(bare) for name in names):
-        shared = Path(bare)
-    else:
-        shared = Path(os.path.commonpath(ws_roots))
-    current = max(
-        (root for root in ws_roots if cwd.is_relative_to(root)),
-        key=lambda root: len(root.parts),
-        default=cwd,
-    )
-    # a prefix more than one level above the workspace means unrelated checkouts: do not share
-    if len(current.parts) - len(shared.parts) >= SHARED_DIR_MAX_PREFIX_DEPTH_DELTA:
-        return cwd
-    return shared
-
-
-def project_identity(cwd: Path, repo_info: RepoInfo | None) -> Path:
-    """Return the directory identifying the project, shared by a repo's workspaces."""
-    if repo_info is None:
-        return cwd
-    if repo_info.jj_workspace_roots is not None:
-        return shared_workspace_root(cwd, repo_info.jj_workspace_roots)
-    return repo_info.root
-
-
-def project_slug(identity: Path) -> str:
+def project_slug(launch_roots: LaunchRoots) -> str:
     """Build the slug naming the project's shared dirs."""
+    identity = launch_roots.jj_store_holder or launch_roots.root
     return "-".join(p.lower() for p in identity.relative_to("/").parts[-2:])
 
 
@@ -454,13 +394,13 @@ def apply_auth_profiles(
     return applied
 
 
-def vcs_dirs(cwd: Path, repo_info: RepoInfo | None) -> list[Path]:
-    """Return the VCS dirs to expose: cwd's, plus the jj default workspace's."""
+def vcs_dirs(cwd: Path, launch_roots: LaunchRoots) -> list[Path]:
+    """Return the VCS dirs to expose: cwd's and the jj store holder's, or none below the launch root."""
     # below a repo root, cwd has no VCS dir of its own, and the repo's stay hidden
-    if (repo_info is not None) and (repo_info.root != cwd):
+    if launch_roots.root != cwd:
         return []
-    default_ws = repo_info.jj_default_ws_root if repo_info is not None else None
-    roots = dict.fromkeys(root for root in (cwd, default_ws) if root is not None)
+    holder = launch_roots.jj_store_holder
+    roots = dict.fromkeys(root for root in (cwd, holder) if root is not None)
     return [root / subdir for root in roots for subdir in (".git", ".jj")]
 
 
@@ -570,6 +510,17 @@ def claude_project_slug(path: Path) -> str:
     return f"{slug[:CLAUDE_SLUG_MAX_LEN]}-{claude_path_hash(str(path))}"
 
 
+def claude_env(config_dir: Path, store_holder: Path | None) -> dict[str, str]:
+    """Build Claude's environment overrides."""
+    # put claude.json, its lock and its rename staging in the host-backed config dir
+    env = {"CLAUDE_CONFIG_DIR": str(config_dir)}
+    if store_holder is not None:
+        # undocumented override sharing per-project memory across jj workspaces
+        project = config_dir / "projects" / claude_project_slug(store_holder)
+        env["CLAUDE_COWORK_MEMORY_PATH_OVERRIDE"] = str(project / "memory")
+    return env
+
+
 def claude_md_symlinks(cwd: Path) -> tuple[tuple[Path, Path], ...]:
     """Return the AGENTS.md to CLAUDE.md link pairs of cwd and its subdirectories."""
     # before Python 3.14, pathlib predicates raise PermissionError in an unsearchable dir
@@ -623,17 +574,13 @@ def prompt_bool(msg: str, *, default: bool = False) -> bool:
             return answers[answer]
 
 
-def confirm_cwd(repo_info: RepoInfo | None) -> Path:
+def confirm_cwd(launch_roots: LaunchRoots) -> Path:
     """Confirm startup directory if needed."""
     cwd = Path.cwd()
-    if (
-        (repo_info is not None)
-        and (repo_info.root != cwd)
-        and prompt_bool(
-            f"Run in repo root {str(repo_info.root)!r} instead of {str(cwd)!r}?"
-        )
+    if (launch_roots.root != cwd) and prompt_bool(
+        f"Run in repo root {str(launch_roots.root)!r} instead of {str(cwd)!r}?"
     ):
-        cwd = repo_info.root
+        cwd = launch_roots.root
     elif cwd in (Path.home(), Path("/")):
         fatal_error(f"Refusing to start in {str(cwd)!r}")
     return cwd
@@ -877,10 +824,10 @@ JJ_BIN = resolve_jj()
 
 # host dirs
 HOME = Path.home()
-REPO_INFO = query_repo_info(Path.cwd())
-JJ_DEFAULT_WS_ROOT = REPO_INFO.jj_default_ws_root if REPO_INFO is not None else None
-IN_JJ_WORKSPACE = REPO_INFO is not None and REPO_INFO.jj_workspace_roots is not None
-CWD = confirm_cwd(REPO_INFO)
+LAUNCH_ROOTS = query_launch_roots(Path.cwd())
+JJ_STORE_HOLDER = LAUNCH_ROOTS.jj_store_holder
+IN_JJ_WORKSPACE = JJ_STORE_HOLDER is not None
+CWD = confirm_cwd(LAUNCH_ROOTS)
 # throwaway launch dir: no exchange dir, and no session history kept
 SCRATCH_MODE = CWD.is_relative_to("/tmp")
 XDG_CACHE_HOME = Path(os.environ.get("XDG_CACHE_HOME", HOME / ".cache"))
@@ -928,9 +875,6 @@ CLAUDE_SLUG_MAX_LEN = 200
 
 # deepest subdirectory level searched for an AGENTS.md to expose as CLAUDE.md
 CLAUDE_MD_MAX_DEPTH = 2
-
-# maximum levels a project's shared dirs may sit above a workspace root before sharing is dropped
-SHARED_DIR_MAX_PREFIX_DEPTH_DELTA = 2
 
 # sandbox dir of the launcher's own runtime paths
 LAUNCHER_RUN_DIR = Path("/run/sandbox-coding-agent")
@@ -987,7 +931,7 @@ MOUNTS: list[Mount] = [
     Mount(XDG_CONFIG_HOME / "jj/repos", MountKind.BIND_RO, HOME / ".config/jj/repos"),
     Mount(XDG_CONFIG_HOME / "rumdl", MountKind.BIND_RO, HOME / ".config/rumdl"),
     Mount(HOME / ".local/libexec/agents", MountKind.BIND_RO),
-    *(Mount(vcs_dir, MountKind.BIND_RO) for vcs_dir in vcs_dirs(CWD, REPO_INFO)),
+    *(Mount(vcs_dir, MountKind.BIND_RO) for vcs_dir in vcs_dirs(CWD, LAUNCH_ROOTS)),
     # overlayfs (writes don't reach host)
     Mount(
         Path(os.environ.get("CARGO_HOME", str(HOME / ".cargo"))),
@@ -1098,22 +1042,7 @@ AGENTS: dict[str, AgentSpec] = {
         ),
         # the dict is built whatever the launched agent is, but these links only serve claude
         symlinks=claude_md_symlinks(CWD) if AGENT == "claude" else (),
-        # put claude.json, its lock and its rename staging in the host-backed config dir
-        env={"CLAUDE_CONFIG_DIR": str(HOME / ".claude")}
-        | (
-            {}
-            if JJ_DEFAULT_WS_ROOT is None
-            # internal and undocumented override, keying Claude's per-project memory on the jj
-            # default workspace so it is shared across workspaces
-            else {
-                "CLAUDE_COWORK_MEMORY_PATH_OVERRIDE": str(
-                    HOME
-                    / ".claude/projects"
-                    / claude_project_slug(JJ_DEFAULT_WS_ROOT)
-                    / "memory"
-                )
-            }
-        ),
+        env=claude_env(HOME / ".claude", JJ_STORE_HOLDER),
     ),
     "codex": AgentSpec(
         agents_md=HOME / ".codex/AGENTS.md",
@@ -1310,7 +1239,7 @@ if __name__ == "__main__":
     handoff_dir: Path | None = None
     shared_dir_mounts: list[Mount] = []
     if not SCRATCH_MODE:
-        slug = project_slug(project_identity(CWD, REPO_INFO))
+        slug = project_slug(LAUNCH_ROOTS)
         exchange_dir = XDG_RUNTIME_DIR / "agents" / slug
         review_dir = HOME / ".local/state/agents/reviews" / slug
         handoff_dir = HOME / ".local/state/agents/handoff" / slug

@@ -26,6 +26,7 @@ FAKE_CONFIG_HOME = FIXTURE_ROOT / "config"
 FAKE_RUNTIME_DIR = FIXTURE_ROOT / "runtime"
 IMPORT_CWD = FIXTURE_ROOT / "cwd"
 BYTES_PER_GIB = 1024**3
+CLAUDE_MEMORY_OVERRIDE = "CLAUDE_COWORK_MEMORY_PATH_OVERRIDE"
 
 
 def load_launcher(
@@ -1342,18 +1343,15 @@ class AgentFilesTests(unittest.TestCase):
 
 
 class ClaudeMemoryEnvTests(TempDirTestCase):
-    """Tests of the Claude memory override keyed on the jj default workspace."""
+    """Tests of the Claude memory override keyed on the jj store holder."""
 
-    def test_no_override_without_jj_default_workspace(self) -> None:
+    def test_no_override_outside_jj(self) -> None:
         """Leave the memory path alone outside a jj repository."""
-        self.assertEqual(
-            launcher.AGENTS["claude"].env,
-            {"CLAUDE_CONFIG_DIR": str(FAKE_HOME / ".claude")},
-        )
+        self.assertNotIn(CLAUDE_MEMORY_OVERRIDE, launcher.AGENTS["claude"].env)
 
     @unittest.skipUnless(launcher.JJ_BIN is not None, "jj is not installed")
-    def test_override_keyed_on_default_workspace(self) -> None:
-        """Point a secondary workspace's memory dir at the default workspace's project slug."""
+    def test_override_keyed_on_store_holder(self) -> None:
+        """Point a secondary workspace's memory dir at the store holder's project slug."""
         base = self.make_temp_dir()
         repo = self.make_jj_repo(base / "default")
         workspace = self.add_jj_workspace(repo, base / "workspace")
@@ -1362,13 +1360,8 @@ class ClaudeMemoryEnvTests(TempDirTestCase):
 
         slug = launcher.claude_project_slug(repo)
         self.assertEqual(
-            module.AGENTS["claude"].env,
-            {
-                "CLAUDE_CONFIG_DIR": str(FAKE_HOME / ".claude"),
-                "CLAUDE_COWORK_MEMORY_PATH_OVERRIDE": str(
-                    FAKE_HOME / ".claude/projects" / slug / "memory"
-                ),
-            },
+            module.AGENTS["claude"].env[CLAUDE_MEMORY_OVERRIDE],
+            str(FAKE_HOME / ".claude/projects" / slug / "memory"),
         )
 
 
@@ -1816,16 +1809,10 @@ class AgentBinaryPathsTests(TempDirTestCase):
 class VcsDirsTests(TempDirTestCase):
     """Tests of the VCS directories exposed in the sandbox."""
 
-    def test_launch_dir_dirs_outside_a_known_repo(self) -> None:
-        """Expose the launch dir's own VCS dirs when no repository is detected."""
+    def test_launch_dir_dirs(self) -> None:
+        """Expose the launch dir's own VCS dirs when it is its own project root."""
         cwd = self.make_temp_dir()
-
-        self.assertEqual(launcher.vcs_dirs(cwd, None), [cwd / ".git", cwd / ".jj"])
-
-    def test_repo_root_dirs(self) -> None:
-        """Expose the VCS dirs of the launch dir when it is the repository root."""
-        cwd = self.make_temp_dir()
-        info = launcher.RepoInfo(cwd, None, None)
+        info = launcher.LaunchRoots(cwd, None)
 
         self.assertEqual(launcher.vcs_dirs(cwd, info), [cwd / ".git", cwd / ".jj"])
 
@@ -1833,60 +1820,31 @@ class VcsDirsTests(TempDirTestCase):
         """Expose no VCS dir when the launch dir sits below the repository root."""
         repo = self.make_temp_dir()
         subdir = repo / "nested"
-        info = launcher.RepoInfo(repo, repo, (repo,))
+        info = launcher.LaunchRoots(repo, repo)
 
         self.assertEqual(launcher.vcs_dirs(subdir, info), [])
 
-    def test_adds_jj_default_workspace_dirs(self) -> None:
-        """Expose the default workspace's VCS dirs when launched from another workspace."""
+    def test_adds_jj_store_holder_dirs(self) -> None:
+        """Expose the store holder's VCS dirs when launched from another workspace."""
         base = self.make_temp_dir()
-        default = base / "main"
+        holder = base / "main"
         ws = base / "ws1"
-        info = launcher.RepoInfo(ws, default, (default, ws))
+        info = launcher.LaunchRoots(ws, holder)
 
         self.assertEqual(
             launcher.vcs_dirs(ws, info),
-            [ws / ".git", ws / ".jj", default / ".git", default / ".jj"],
+            [ws / ".git", ws / ".jj", holder / ".git", holder / ".jj"],
         )
 
-    def test_default_workspace_dirs_are_not_duplicated(self) -> None:
-        """Expose the VCS dirs once when launched from the default workspace itself."""
-        default = self.make_temp_dir()
-        info = launcher.RepoInfo(default, default, (default,))
+    def test_store_holder_dirs_are_not_duplicated(self) -> None:
+        """Expose the VCS dirs once when launched from the store holder itself."""
+        holder = self.make_temp_dir()
+        info = launcher.LaunchRoots(holder, holder)
 
         self.assertEqual(
-            launcher.vcs_dirs(default, info),
-            [default / ".git", default / ".jj"],
+            launcher.vcs_dirs(holder, info),
+            [holder / ".git", holder / ".jj"],
         )
-
-
-class ProjectIdentityTests(TempDirTestCase):
-    """Tests of the identity directory keying the project's shared dirs."""
-
-    def test_cwd_outside_a_repo(self) -> None:
-        """Key on the launch dir when it is not in a repository."""
-        cwd = self.make_temp_dir()
-
-        self.assertEqual(launcher.project_identity(cwd, None), cwd)
-
-    def test_git_repo_root(self) -> None:
-        """Key on the repository root in a git repository."""
-        repo = self.make_temp_dir()
-        subdir = repo / "nested"
-
-        info = launcher.RepoInfo(repo, None, None)
-
-        self.assertEqual(launcher.project_identity(subdir, info), repo)
-
-    def test_jj_workspaces_share_a_root(self) -> None:
-        """Key every workspace of a jj repository on their shared directory."""
-        base = self.make_temp_dir()
-        roots = [base / "proj/main", base / "proj/ws1"]
-        for root in roots:
-            root.mkdir(parents=True)
-        info = launcher.RepoInfo(roots[1], roots[0], tuple(roots))
-
-        self.assertEqual(launcher.project_identity(roots[1], info), base / "proj")
 
 
 class ParseCpuListTests(unittest.TestCase):
@@ -2095,222 +2053,112 @@ class ResolveJjTests(TempDirTestCase):
             self.assertEqual(launcher.resolve_jj(), str(real_dir / "jj"))
 
 
-class RunCaptureTests(unittest.TestCase):
-    """Tests of command output capture."""
+class JjStoreHolderTests(TempDirTestCase):
+    """Tests of the lookup of the workspace holding a jj repository's store."""
 
-    def test_returns_stdout(self) -> None:
-        """Return the standard output of a successful command."""
-        self.assertEqual(launcher.run_capture(["echo", "out"]), "out\n")
+    def test_holder_resolves_to_itself(self) -> None:
+        """Resolve the workspace holding the store to its own root."""
+        holder = self.make_temp_dir()
+        (holder / ".jj/repo").mkdir(parents=True)
 
-    def test_returns_none_on_failure(self) -> None:
-        """Return None when the command exits non-zero."""
-        self.assertIsNone(launcher.run_capture(["false"]))
+        self.assertEqual(launcher.jj_store_holder(holder), holder)
 
-    def test_returns_none_when_command_is_missing(self) -> None:
-        """Return None when the command cannot be run at all."""
-        self.assertIsNone(launcher.run_capture(["/nonexistent/command"]))
+    def test_sibling_follows_relative_store_path(self) -> None:
+        """Resolve a workspace to the holder its relative store path points at."""
+        base = self.make_temp_dir()
+        holder = base / "proj/master"
+        (holder / ".jj/repo").mkdir(parents=True)
+        ws = base / "proj/ws"
+        (ws / ".jj").mkdir(parents=True)
+        (ws / ".jj/repo").write_text("../../master/.jj/repo")
+
+        self.assertEqual(launcher.jj_store_holder(ws), holder)
+
+    def test_sibling_follows_symlinked_store_dir(self) -> None:
+        """Resolve a workspace whose store dir is a symlink to the holder it points into."""
+        base = self.make_temp_dir()
+        holder = base / "master"
+        (holder / ".jj/repo").mkdir(parents=True)
+        ws = base / "ws"
+        (ws / ".jj").mkdir(parents=True)
+        (ws / ".jj/repo").symlink_to(holder / ".jj/repo")
+
+        self.assertEqual(launcher.jj_store_holder(ws), holder)
+
+    def test_dangling_store_path_raises(self) -> None:
+        """Fail on a workspace whose store path leads nowhere."""
+        ws = self.make_temp_dir()
+        (ws / ".jj").mkdir()
+        (ws / ".jj/repo").write_text("../gone/.jj/repo")
+
+        with self.assertRaises(FileNotFoundError):
+            launcher.jj_store_holder(ws)
 
 
-class GitToplevelTests(TempDirTestCase):
-    """Tests of git repository toplevel discovery."""
+class QueryLaunchRootsTests(TempDirTestCase):
+    """Tests of the resolution of the launch dir's project roots."""
 
-    def test_returns_toplevel_from_subdir(self) -> None:
-        """Find the git toplevel from a nested directory."""
+    def test_launch_dir_outside_repo(self) -> None:
+        """Root a launch dir outside any repository on itself."""
+        cwd = self.make_temp_dir()
+
+        self.assertEqual(
+            launcher.query_launch_roots(cwd), launcher.LaunchRoots(cwd, None)
+        )
+
+    def test_git_repo_root(self) -> None:
+        """Root a git repository subdir on the repository toplevel."""
         repo = self.make_git_repo()
         subdir = repo / "nested"
         subdir.mkdir()
 
-        with contextlib.chdir(subdir):
-            self.assertEqual(launcher.git_toplevel(), repo)
+        self.assertEqual(
+            launcher.query_launch_roots(subdir), launcher.LaunchRoots(repo, None)
+        )
 
-    def test_returns_none_outside_repo(self) -> None:
-        """Find no toplevel outside any git repository."""
-        with contextlib.chdir(self.make_temp_dir()):
-            self.assertIsNone(launcher.git_toplevel())
-
-
-class JjWorkspacesTests(TempDirTestCase):
-    """Tests of the enumeration of a jj repository's workspaces."""
-
-    def test_returns_none_outside_repo(self) -> None:
-        """Find no workspaces outside any jj repository."""
-        with contextlib.chdir(self.make_temp_dir()):
-            self.assertIsNone(launcher.jj_workspaces())
-
-    @unittest.skipUnless(launcher.JJ_BIN is not None, "jj is not installed")
-    def test_returns_default_workspace(self) -> None:
-        """Return the sole default workspace of a single-workspace repository."""
-        repo = self.make_jj_repo(self.make_temp_dir() / "repo")
-        with contextlib.chdir(repo):
-            self.assertEqual(launcher.jj_workspaces(), {"default": repo})
-
-    @unittest.skipUnless(launcher.JJ_BIN is not None, "jj is not installed")
-    def test_returns_all_named_workspaces(self) -> None:
-        """Return every workspace name and root from any workspace of the repository."""
-        base = self.make_temp_dir()
-        repo = self.make_jj_repo(base / "main")
-        ws1 = self.add_jj_workspace(repo, base / "ws1")
-
-        for cwd in (repo, ws1):
-            with contextlib.chdir(cwd):
-                self.assertEqual(
-                    launcher.jj_workspaces(),
-                    {"default": repo, "ws1": ws1},
-                )
-
-    def test_skips_workspace_listed_without_root(self) -> None:
-        """Leave out a workspace listed without a root, as jj before 0.46 lists a deleted one."""
-        listing = "default\t/repo/main\nws1\t\n"
-        with (
-            unittest.mock.patch.object(launcher, "JJ_BIN", "/usr/bin/jj"),
-            unittest.mock.patch.object(launcher, "run_capture", return_value=listing),
-        ):
-            self.assertEqual(launcher.jj_workspaces(), {"default": Path("/repo/main")})
-
-
-class QueryRepoInfoTests(TempDirTestCase):
-    """Tests of single-query VCS layout resolution."""
-
-    def test_returns_none_outside_repo(self) -> None:
-        """Resolve no layout outside any repository."""
-        cwd = self.make_temp_dir()
-        with contextlib.chdir(cwd):
-            self.assertIsNone(launcher.query_repo_info(cwd))
-
-    def test_git_repo_sets_root_only(self) -> None:
-        """Resolve a git repository to its toplevel with no jj fields."""
+    def test_launch_dir_without_git(self) -> None:
+        """Root a git repository subdir on itself when git is not installed."""
         repo = self.make_git_repo()
         subdir = repo / "nested"
         subdir.mkdir()
 
-        with contextlib.chdir(subdir):
-            info = launcher.query_repo_info(subdir)
+        with unittest.mock.patch.dict(os.environ, {"PATH": "/nonexistent"}):
+            roots = launcher.query_launch_roots(subdir)
 
-        self.assertEqual(info, launcher.RepoInfo(repo, None, None))
+        self.assertEqual(roots, launcher.LaunchRoots(subdir, None))
+
+    def test_jj_ignored_without_jj(self) -> None:
+        """Root a colocated repository through git when jj is not installed."""
+        repo = self.make_git_repo()
+        (repo / ".jj").mkdir()
+
+        with unittest.mock.patch.object(launcher, "JJ_BIN", None):
+            roots = launcher.query_launch_roots(repo)
+
+        self.assertEqual(roots, launcher.LaunchRoots(repo, None))
 
     @unittest.skipUnless(launcher.JJ_BIN is not None, "jj is not installed")
-    def test_jj_single_workspace(self) -> None:
-        """Resolve a single-workspace jj repo to itself as root, default and sole workspace."""
-        repo = self.make_jj_repo(self.make_temp_dir() / "repo")
-        with contextlib.chdir(repo):
-            info = launcher.query_repo_info(repo)
-
-        self.assertEqual(info, launcher.RepoInfo(repo, repo, (repo,)))
-
-    @unittest.skipUnless(launcher.JJ_BIN is not None, "jj is not installed")
-    def test_jj_multi_workspace_keys_current_and_default(self) -> None:
-        """Key root on the current workspace while listing all roots and the default."""
+    def test_jj_workspace_addition_keeps_the_store_holder(self) -> None:
+        """Key jj workspaces on the store holder, rooting a nested one on its nearest workspace."""
         base = self.make_temp_dir()
-        repo = self.make_jj_repo(base / "main")
-        ws1 = self.add_jj_workspace(repo, base / "ws1")
-
-        with contextlib.chdir(ws1):
-            info = launcher.query_repo_info(ws1)
-
-        assert info is not None
-        self.assertEqual(info.root, ws1)
-        self.assertEqual(info.jj_default_ws_root, repo)
-        self.assertEqual(set(info.jj_workspace_roots or []), {repo, ws1})
-
-
-class SharedWorkspaceRootTests(TempDirTestCase):
-    """Tests of the exchange root shared across a repository's workspaces."""
-
-    def build(self, rel_roots: list[str]) -> tuple[Path, list[Path]]:
-        """Create the given workspace directories under a fresh base."""
-        base = self.make_temp_dir()
-        roots = [base / rel for rel in rel_roots]
-        for root in roots:
-            root.mkdir(parents=True, exist_ok=True)
-        return base, roots
-
-    def test_single_workspace_returns_itself(self) -> None:
-        """Key on the sole workspace root when there is only one."""
-        base, roots = self.build(["proj"])
-
-        self.assertEqual(launcher.shared_workspace_root(roots[0], roots), base / "proj")
-
-    def test_nested_generic_default_collapses_to_project(self) -> None:
-        """Drop a generic default workspace name, keying on the grouping dir."""
-        base, roots = self.build(["proj/master", "proj/ws1", "proj/ws2"])
+        master = self.make_jj_repo(base / "proj/master")
+        before = launcher.query_launch_roots(master)
+        ws = self.add_jj_workspace(master, master / "ws")
+        nested = ws / "nested"
+        nested.mkdir()
 
         self.assertEqual(
-            launcher.shared_workspace_root(base / "proj/ws1", roots), base / "proj"
+            [
+                before,
+                launcher.query_launch_roots(master),
+                launcher.query_launch_roots(nested),
+            ],
+            [
+                launcher.LaunchRoots(master, master),
+                launcher.LaunchRoots(master, master),
+                launcher.LaunchRoots(ws, master),
+            ],
         )
-
-    def test_nested_shared_letter_prefix_keys_on_project(self) -> None:
-        """Key on the grouping dir when the workspace names share leading letters."""
-        base, roots = self.build(["proj/master", "proj/main"])
-
-        self.assertEqual(
-            launcher.shared_workspace_root(base / "proj/main", roots), base / "proj"
-        )
-
-    def test_flat_bare_default_keeps_project(self) -> None:
-        """Keep the bare project dir when flat siblings share it as a prefix."""
-        base, roots = self.build(["proj", "proj-ws1", "proj-ws2"])
-
-        self.assertEqual(
-            launcher.shared_workspace_root(base / "proj-ws1", roots), base / "proj"
-        )
-
-    def test_flat_and_nested_share_across_workspaces(self) -> None:
-        """Resolve every workspace of a repo to the same root."""
-        # the bare project dir need not be listed first
-        base, roots = self.build(["proj-ws1", "proj-ws2", "proj"])
-
-        resolved = {launcher.shared_workspace_root(root, roots) for root in roots}
-
-        self.assertEqual(resolved, {base / "proj"})
-
-    def test_flat_non_bare_default_collapses_to_parent(self) -> None:
-        """Collapse to the container when no bare project dir anchors the prefix."""
-        base, roots = self.build(["proj-main", "proj-ws1", "proj-ws2"])
-
-        self.assertEqual(launcher.shared_workspace_root(base / "proj-ws1", roots), base)
-
-    def test_flat_shared_letters_ignore_unrelated_dir(self) -> None:
-        """Collapse to the container even when a dir outside the repo matches the shared letters."""
-        base, roots = self.build(["proj-ws1", "proj-ws2"])
-        (base / "proj-ws").mkdir()
-
-        self.assertEqual(launcher.shared_workspace_root(base / "proj-ws1", roots), base)
-
-    def test_no_workspace_falls_back_to_cwd(self) -> None:
-        """Key on cwd when the repo lists no workspace."""
-        cwd = self.make_temp_dir()
-
-        self.assertEqual(launcher.shared_workspace_root(cwd, ()), cwd)
-
-    def test_cwd_in_workspace_subdir(self) -> None:
-        """Resolve the shared root from a directory below a workspace root."""
-        base, roots = self.build(["proj/master", "proj/ws1"])
-        subdir = base / "proj/ws1/nested"
-        subdir.mkdir()
-
-        self.assertEqual(launcher.shared_workspace_root(subdir, roots), base / "proj")
-
-    def test_scattered_workspaces_fall_back_to_cwd(self) -> None:
-        """Give up sharing when the common prefix climbs far above the workspaces."""
-        base, roots = self.build(["group/proj/master", "elsewhere/exp"])
-        cwd = base / "group/proj/master"
-
-        self.assertEqual(launcher.shared_workspace_root(cwd, roots), cwd)
-
-    def test_guardrail_shares_one_level_above(self) -> None:
-        """Share when the common prefix is exactly one level above the workspace."""
-        base, roots = self.build(["a/b/ws1", "a/b/ws2"])
-
-        self.assertEqual(
-            launcher.shared_workspace_root(base / "a/b/ws1", roots), base / "a/b"
-        )
-
-    def test_guardrail_drops_two_levels_above(self) -> None:
-        """Give up sharing when the common prefix is two levels above the workspace."""
-        base, roots = self.build(["a/b/ws", "a/c/ws"])
-        cwd = base / "a/b/ws"
-
-        self.assertEqual(launcher.shared_workspace_root(cwd, roots), cwd)
 
 
 class ScratchModeTests(TempDirTestCase):
@@ -2335,19 +2183,32 @@ class ProjectSlugTests(unittest.TestCase):
     def test_builds_slug_from_last_two_parts(self) -> None:
         """Build the slug from the identity's last two components."""
         self.assertEqual(
-            launcher.project_slug(Path("/home/x/Projets/proj")), "projets-proj"
+            launcher.project_slug(
+                launcher.LaunchRoots(Path("/home/x/Projets/proj"), None)
+            ),
+            "projets-proj",
         )
 
     def test_lowercases_components(self) -> None:
         """Lowercase the identity components in the slug."""
         self.assertEqual(
-            launcher.project_slug(Path("/home/x/Projets/AgentSandbox")),
+            launcher.project_slug(
+                launcher.LaunchRoots(Path("/home/x/Projets/AgentSandbox"), None)
+            ),
             "projets-agentsandbox",
         )
 
     def test_identity_under_root(self) -> None:
         """Build the slug from the only component of an identity right under the root."""
-        self.assertEqual(launcher.project_slug(Path("/etc")), "etc")
+        self.assertEqual(
+            launcher.project_slug(launcher.LaunchRoots(Path("/etc"), None)), "etc"
+        )
+
+    def test_jj_workspace_keys_on_store_holder(self) -> None:
+        """Build a jj workspace's slug from the workspace holding the repo store."""
+        roots = launcher.LaunchRoots(Path("/w/proj/ws"), Path("/w/proj/master"))
+
+        self.assertEqual(launcher.project_slug(roots), "proj-master")
 
 
 class ClaudePathHashTests(unittest.TestCase):
@@ -2513,7 +2374,7 @@ class ConfirmCwdTests(TempDirTestCase):
         cwd = self.make_temp_dir()
 
         with contextlib.chdir(cwd):
-            self.assertEqual(launcher.confirm_cwd(None), cwd)
+            self.assertEqual(launcher.confirm_cwd(launcher.LaunchRoots(cwd, None)), cwd)
 
     def test_refuses_home(self) -> None:
         """Exit when started directly in the home directory."""
@@ -2524,7 +2385,7 @@ class ConfirmCwdTests(TempDirTestCase):
             contextlib.redirect_stderr(io.StringIO()),
             self.assertRaises(SystemExit) as ctx,
         ):
-            launcher.confirm_cwd(None)
+            launcher.confirm_cwd(launcher.LaunchRoots(home, None))
 
         self.assertEqual(ctx.exception.code, 1)
 
@@ -2535,7 +2396,7 @@ class ConfirmCwdTests(TempDirTestCase):
             contextlib.redirect_stderr(io.StringIO()),
             self.assertRaises(SystemExit) as ctx,
         ):
-            launcher.confirm_cwd(None)
+            launcher.confirm_cwd(launcher.LaunchRoots(Path("/"), None))
 
         self.assertEqual(ctx.exception.code, 1)
 
@@ -2552,7 +2413,7 @@ class ConfirmCwdTests(TempDirTestCase):
         ):
             stdin.isatty.return_value = True
             self.assertEqual(
-                launcher.confirm_cwd(launcher.RepoInfo(repo, None, None)), repo
+                launcher.confirm_cwd(launcher.LaunchRoots(repo, None)), repo
             )
 
     def test_prompt_declined_stays_in_cwd(self) -> None:
@@ -2567,7 +2428,7 @@ class ConfirmCwdTests(TempDirTestCase):
         ):
             stdin.isatty.return_value = False
             self.assertEqual(
-                launcher.confirm_cwd(launcher.RepoInfo(repo, None, None)), subdir
+                launcher.confirm_cwd(launcher.LaunchRoots(repo, None)), subdir
             )
 
 

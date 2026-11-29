@@ -39,11 +39,11 @@ ALPINE_BRANCH = "v3.24"
 ALPINE_ARCH = "x86_64"
 ALPINE_CDN = "https://dl-cdn.alpinelinux.org/alpine"
 ALPINE_REPOSITORIES = ("main", "community")
-# Packages the host harness itself depends on: the guest sshd (dropbear),
-# the SSH login shell, and the terminfo database for native terminal rendering.
+# Packages the host harness itself depends on to serve SSH sessions from the guest.
 HARNESS_PACKAGES = (
     "bash",
     "dropbear",
+    "iproute2-ss",
     "ncurses-terminfo",
 )
 # Developer tooling made available to the coding agent inside the guest.
@@ -149,7 +149,7 @@ DEFAULT_SHUTDOWN_TIMEOUT_SECONDS = 3.0
 RUNTIME_PREFIX = f"{SCRIPT_NAME}-"
 PREPARE_LOCK_FILENAME = "prepare.lock"
 SESSION_LOCK_FILENAME = "session.lock"
-PREPARE_RECIPE_VERSION = 11
+PREPARE_RECIPE_VERSION = 12
 ROOTFS_STATE_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
 BOOT_TRACE_ENV_VAR = "AGENT_MICROVM_BOOT_TRACE"
 HOST_TRACE_VIRTIOFSD_LAUNCHED = "host:virtiofsd-launched"
@@ -627,9 +627,18 @@ boot_trace host-key-ready
 
 ifconfig lo 127.0.0.1 netmask 255.0.0.0 up
 dropbear -F -E -s -r /etc/dropbear/ed25519_host_key -p {GUEST_SSH_TCP_PORT} 2>/dev/console &
+dropbear_pid=$!
 boot_trace dropbear-launched
+until ss -Hltn "sport = :{GUEST_SSH_TCP_PORT}" | grep -q .; do
+    if ! kill -0 "$dropbear_pid" 2>/dev/null; then
+        echo "{GUEST_FATAL_PREFIX}Dropbear exited before listening"
+        poweroff -f
+    fi
+    sleep {POLL_SECONDS}
+done
+boot_trace dropbear-listening
 echo "{GUEST_READY_MARKER}"
-wait
+wait "$dropbear_pid"
 poweroff -f
 """
 

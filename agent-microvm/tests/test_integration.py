@@ -34,6 +34,7 @@ BUILD_TIMEOUT_SECONDS = 300.0
 GUEST_RUN_TIMEOUT_SECONDS = 10.0
 PEER_WAIT_TIMEOUT_SECONDS = 30.0
 PEER_WAIT_INTERVAL_SECONDS = 0.2
+DROPBEAR_START_DELAY_SECONDS = 2
 APK_TEST_PACKAGE = "figlet"
 PING_TARGET = "1.1.1.1"
 DNS_TEST_HOSTNAME = "one.one.one.one"
@@ -101,6 +102,35 @@ def peer_wait_script(marker_path: Path, target_path: Path) -> str:
         f"echo ready > {shlex.quote(str(marker_path))}\n"
         f"timeout {int(PEER_WAIT_TIMEOUT_SECONDS)} sh -c {shlex.quote(wait)}\n"
     )
+
+
+def run_true_with_dropbear_shim(
+    shim_body: str, timeout: float = GUEST_RUN_TIMEOUT_SECONDS
+) -> subprocess.CompletedProcess[str]:
+    """Boot a throwaway VM from the cached artifacts, with dropbear shadowed by a shell function running shim_body, and run true."""
+    source = agent_microvm.default_artifacts()
+    shebang, body = agent_microvm.guest_init_script().split("\n", 1)
+    with (
+        tempfile.TemporaryDirectory() as cache_dir,
+        tempfile.TemporaryDirectory() as overlay_dir,
+        unittest.mock.patch.dict(os.environ, {"XDG_CACHE_HOME": cache_dir}),
+    ):
+        target = agent_microvm.default_artifacts()
+        target.kernel_path.parent.mkdir(parents=True)
+        target.kernel_path.symlink_to(source.kernel_path)
+        target.usr_squashfs_path.symlink_to(source.usr_squashfs_path)
+        overlay_path = Path(overlay_dir)
+        init_path = overlay_path / "init"
+        init_path.write_text(
+            f"{shebang}\ndropbear() {{ {shim_body}; }}\n{body}", encoding="utf-8"
+        )
+        init_path.chmod(0o755)
+        # The appended archive's init replaces the cached one.
+        shutil.copyfile(source.initramfs_path, target.initramfs_path)
+        with target.initramfs_path.open("ab") as archive:
+            archive.write(agent_microvm.pack_directory_initramfs(overlay_path))
+        shutil.copyfile(source.prepare_marker_path, target.prepare_marker_path)
+        return run_guest(("true",), timeout=timeout)
 
 
 @unittest.skipUnless(INTEGRATION_ENABLED, SKIP_REASON)
@@ -261,6 +291,23 @@ class MicrovmIntegrationTests(unittest.TestCase):
             ),
         ):
             agent_microvm.run_microvm(("true",))
+
+    def test_connects_once_late_dropbear_listens(self) -> None:
+        """Run the session when dropbear binds its port well after the guest boots."""
+        result = run_true_with_dropbear_shim(
+            f'sleep {DROPBEAR_START_DELAY_SECONDS}; command dropbear "$@"',
+            GUEST_RUN_TIMEOUT_SECONDS + DROPBEAR_START_DELAY_SECONDS,
+        )
+
+        with self.subTest(stderr=result.stderr):
+            self.assertEqual(result.returncode, 0)
+
+    def test_dropbear_exit_before_listening_raises_guest_error(self) -> None:
+        """Stop with the guest's error when dropbear exits before binding its port."""
+        result = run_true_with_dropbear_shim("return 1")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("RuntimeError: Dropbear exited before listening\n", result.stderr)
 
     def test_concurrent_vms_exchange_files(self) -> None:
         """Boot two VMs at once and have each read a file the other wrote."""

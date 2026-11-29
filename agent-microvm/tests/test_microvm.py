@@ -1010,16 +1010,31 @@ class MicrovmCommandTests(unittest.TestCase):
             script,
         )
 
-    def test_guest_init_starts_dropbear_before_ready_marker(self) -> None:
-        """Launch dropbear before printing the marker the host waits on to connect."""
+    def test_guest_init_prints_ready_marker_once_dropbear_listens(self) -> None:
+        """Wait for dropbear's listening socket before printing the marker the host waits on."""
         script = agent_microvm.guest_init_script()
 
         dropbear_index = script.index(
             "dropbear -F -E -s -r /etc/dropbear/ed25519_host_key"
         )
+        listen_wait_index = script.index(
+            f'until ss -Hltn "sport = :{agent_microvm.GUEST_SSH_TCP_PORT}" | grep -q .; do'
+        )
         marker_index = script.index(f'echo "{agent_microvm.GUEST_READY_MARKER}"')
 
-        self.assertLess(dropbear_index, marker_index)
+        self.assertLess(dropbear_index, listen_wait_index)
+        self.assertLess(listen_wait_index, marker_index)
+
+    def test_guest_init_powers_off_when_dropbear_exits_before_listening(self) -> None:
+        """Generate guest init that reports dropbear exiting before it listens and powers off."""
+        script = agent_microvm.guest_init_script()
+
+        self.assertIn(
+            '    if ! kill -0 "$dropbear_pid" 2>/dev/null; then\n'
+            f'        echo "{agent_microvm.GUEST_FATAL_PREFIX}Dropbear exited before listening"\n'
+            "        poweroff -f\n",
+            script,
+        )
 
     def test_guest_init_brings_up_dhcp_networking(self) -> None:
         """Generate guest init that loads virtio-net and configures the NIC over DHCP."""
@@ -1040,6 +1055,7 @@ class MicrovmCommandTests(unittest.TestCase):
             "workspace-ready",
             "network-ready",
             "dropbear-launched",
+            "dropbear-listening",
         ):
             self.assertIn(f"boot_trace {phase}", script)
         self.assertIn(f'printf "{agent_microvm.GUEST_TRACE_PREFIX}', script)

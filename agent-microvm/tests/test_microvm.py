@@ -1,13 +1,18 @@
 """Test QEMU microvm prototype command and initramfs construction."""
 
 import base64
+import ctypes
+import errno
 import fcntl
+import functools
 import importlib.machinery
 import importlib.util
 import io
 import logging
 import os
+import signal
 import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -1384,6 +1389,55 @@ class MicrovmCommandTests(unittest.TestCase):
             agent_microvm.main()
 
         self.assertEqual(run_microvm.call_args.args[0], argv)
+
+    def test_die_with_parent_fails_child_whose_parent_changed(self) -> None:
+        """Fail the child before exec when the expected parent is no longer its parent."""
+        with self.assertRaises(subprocess.SubprocessError):
+            subprocess.run(
+                [sys.executable, "-c", ""],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                # The test's own parent stands for the reaper adopting an orphan.
+                preexec_fn=functools.partial(
+                    agent_microvm.die_with_parent, os.getppid(), signal.SIGTERM
+                ),
+            )
+
+    def test_die_with_parent_raises_on_prctl_failure(self) -> None:
+        """Raise OSError with the errno prctl reports when it refuses the parent-death signal."""
+        libc = unittest.mock.Mock()
+        libc.prctl.return_value = -1
+        with (
+            unittest.mock.patch.object(ctypes, "CDLL", return_value=libc),
+            unittest.mock.patch.object(ctypes, "get_errno", return_value=errno.EPERM),
+            self.assertRaises(OSError) as raised,
+        ):
+            agent_microvm.die_with_parent(os.getppid(), signal.SIGTERM)
+        self.assertEqual(raised.exception.errno, errno.EPERM)
+
+    def test_main_exits_on_termination_signal(self) -> None:
+        """Raise SystemExit with the shell's signal status when a termination signal arrives mid-session."""
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            self.addCleanup(signal.signal, signum, signal.getsignal(signum))
+            # Ignored until main() installs its handler, so a missing handler
+            # fails the test instead of killing the runner.
+            signal.signal(signum, signal.SIG_IGN)
+            with self.subTest(signal=signum.name):
+                with (
+                    unittest.mock.patch.object(sys, "argv", ("agent-microvm",)),
+                    unittest.mock.patch.object(
+                        agent_microvm,
+                        "run_microvm",
+                        side_effect=lambda _command, signum=signum: os.kill(
+                            os.getpid(), signum
+                        ),
+                    ),
+                    self.assertRaises(SystemExit) as caught,
+                ):
+                    agent_microvm.main()
+
+                self.assertEqual(caught.exception.code, 128 + signum)
 
     def test_verbose_subprocess_stdout_discards_output_without_debug(self) -> None:
         """Discard chatty subprocess output when debugging is disabled."""

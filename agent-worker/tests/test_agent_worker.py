@@ -1,6 +1,9 @@
 """Test the agent-worker launcher."""
 
 import contextlib
+import ctypes
+import errno
+import functools
 import importlib.machinery
 import importlib.util
 import io
@@ -1043,6 +1046,32 @@ class ProcessTests(FakeHomeTestCase):
         ):
             (self.bin_dir / name).write_text(f"#!/bin/sh\n{script}\n")
         self.env = os.environ | {"PATH": f"{self.bin_dir}:{os.defpath}"}
+
+    def test_die_with_parent_fails_child_whose_parent_changed(self) -> None:
+        """Fail the child before exec when the expected parent is no longer its parent."""
+        with self.assertRaises(subprocess.SubprocessError):
+            subprocess.run(
+                [sys.executable, "-c", ""],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                # The test's own parent stands for the reaper adopting an orphan.
+                preexec_fn=functools.partial(
+                    agent_worker.die_with_parent, os.getppid()
+                ),
+            )
+
+    def test_die_with_parent_raises_on_prctl_failure(self) -> None:
+        """Raise OSError with the errno prctl reports when it refuses the parent-death signal."""
+        libc = unittest.mock.Mock()
+        libc.prctl.return_value = -1
+        with (
+            unittest.mock.patch.object(ctypes, "CDLL", return_value=libc),
+            unittest.mock.patch.object(ctypes, "get_errno", return_value=errno.EPERM),
+            self.assertRaises(OSError) as raised,
+        ):
+            agent_worker.die_with_parent(os.getppid())
+        self.assertEqual(raised.exception.errno, errno.EPERM)
 
     def run_worker(
         self,

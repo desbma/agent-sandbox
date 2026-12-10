@@ -6,6 +6,7 @@ import argparse
 import ctypes
 import dataclasses
 import enum
+import functools
 import json
 import os
 import re
@@ -1006,10 +1007,12 @@ def select_launch(request: Request, prompt: str) -> Launch:
     raise SystemExit("\n".join(["No harness can satisfy the request:", *refusals]))
 
 
-def die_with_parent() -> None:
-    """Have the calling process receive SIGKILL when its parent dies."""
+def die_with_parent(parent_pid: int) -> None:
+    """Have the calling process receive SIGKILL when its parent dies, raising if parent_pid is no longer its parent."""
     if ctypes.CDLL(None, use_errno=True).prctl(PR_SET_PDEATHSIG, signal.SIGKILL):
         raise OSError(ctypes.get_errno(), "prctl(PR_SET_PDEATHSIG) failed")
+    if os.getppid() != parent_pid:
+        raise ProcessLookupError(f"Parent {parent_pid} exited before its child started")
 
 
 def run_child(launch: Launch, stdin: IO[bytes]) -> NoReturn:
@@ -1027,7 +1030,7 @@ def run_child(launch: Launch, stdin: IO[bytes]) -> NoReturn:
             stderr=stderr,
             env=inherited | launch.env,
             # no other way to set the parent-death signal
-            preexec_fn=die_with_parent,  # noqa: PLW1509
+            preexec_fn=functools.partial(die_with_parent, os.getpid()),  # noqa: PLW1509
         ) as child:
             for signum in FORWARDED_SIGNALS:
                 signal.signal(signum, lambda signum, _frame: child.send_signal(signum))

@@ -11,8 +11,10 @@ from __future__ import annotations
 #     apt install cpio openssh-client passt python3 qemu-system-x86 squashfs-tools virtiofsd
 import base64
 import contextlib
+import ctypes
 import dataclasses
 import fcntl
+import functools
 import ipaddress
 import logging
 import os
@@ -31,6 +33,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    import types
     from collections.abc import Callable, Generator, Sequence
 
 SCRIPT_NAME = Path(__file__).resolve().name
@@ -146,6 +149,9 @@ VIRTIOFSD_SOCKET_TIMEOUT_SECONDS = 3.0
 GUEST_READY_TIMEOUT_SECONDS = 30.0
 VCPU_DISCOVERY_TIMEOUT_SECONDS = 5.0
 DEFAULT_SHUTDOWN_TIMEOUT_SECONDS = 3.0
+# Offset a shell adds to a signal number to report a death by that signal
+SIGNAL_EXIT_STATUS_BASE = 128
+PR_SET_PDEATHSIG = 1
 RUNTIME_PREFIX = f"{SCRIPT_NAME}-"
 PREPARE_LOCK_FILENAME = "prepare.lock"
 SESSION_LOCK_FILENAME = "session.lock"
@@ -1154,12 +1160,14 @@ def run_processes(
     console_log_path = config.console_log_path
     socket_paths = [share.socket_path for share in config.shares]
     virtiofsd_processes: list[subprocess.Popen[bytes]] = []
+    die_with_launcher = functools.partial(die_with_parent, os.getpid(), signal.SIGKILL)
     try:
         virtiofsd_processes.extend(
             subprocess.Popen(
                 command,
                 stdout=verbose_subprocess_stdout(),
                 stderr=subprocess.STDOUT,
+                preexec_fn=die_with_launcher,  # noqa: PLW1509
             )
             for command in virtiofsd_commands
         )
@@ -1168,7 +1176,10 @@ def run_processes(
         trace.mark(HOST_TRACE_VIRTIOFSD_READY)
         with console_log_path.open("wb") as console_log:
             qemu_process = subprocess.Popen(
-                qemu_command, stdout=console_log, stderr=subprocess.STDOUT
+                qemu_command,
+                stdout=console_log,
+                stderr=subprocess.STDOUT,
+                preexec_fn=die_with_launcher,  # noqa: PLW1509
             )
             trace.mark(HOST_TRACE_QEMU_LAUNCHED)
             try:
@@ -1189,7 +1200,11 @@ def run_processes(
 
 def run_ssh_session(ssh_command: Sequence[str]) -> int:
     """Run the foreground ssh client, returning its exit status."""
-    ssh_process = subprocess.Popen(ssh_command)
+    ssh_process = subprocess.Popen(
+        ssh_command,
+        # ssh restores the terminal on SIGTERM
+        preexec_fn=functools.partial(die_with_parent, os.getpid(), signal.SIGTERM),  # noqa: PLW1509
+    )
     try:
         return ssh_process.wait()
     except KeyboardInterrupt:
@@ -1305,6 +1320,14 @@ def pin_vcpus(qemu_process: subprocess.Popen[bytes], pin: Sequence[int]) -> None
         os.sched_setaffinity(threads[index], {host_cpu})
 
 
+def die_with_parent(parent_pid: int, signum: signal.Signals) -> None:
+    """Have the calling process receive signum when the parent thread that spawned it exits, raising if parent_pid is no longer its parent."""
+    if ctypes.CDLL(None, use_errno=True).prctl(PR_SET_PDEATHSIG, signum):
+        raise OSError(ctypes.get_errno(), "prctl(PR_SET_PDEATHSIG) failed")
+    if os.getppid() != parent_pid:
+        raise ProcessLookupError(f"Parent {parent_pid} exited before its child started")
+
+
 def terminate_process(process: subprocess.Popen[bytes]) -> None:
     """Terminate a child process if it is still running."""
     if process.poll() is not None:
@@ -1334,6 +1357,11 @@ The exchange directory persists across VMs:
 """
 
 
+def exit_on_signal(signum: int, _frame: types.FrameType | None) -> None:
+    """Raise SystemExit with the status a shell reports for a death by signum."""
+    sys.exit(SIGNAL_EXIT_STATUS_BASE + signum)
+
+
 def main() -> int:
     """Run the command line interface."""
     arguments = sys.argv[1:]
@@ -1341,6 +1369,8 @@ def main() -> int:
         print(usage(), end="")
         return 0
     configure_logging()
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, exit_on_signal)
     return run_microvm(arguments)
 
 

@@ -5,11 +5,14 @@ import dataclasses
 import importlib.machinery
 import importlib.util
 import os
+import select
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import unittest.mock
 import uuid
@@ -38,6 +41,9 @@ DROPBEAR_START_DELAY_SECONDS = 2
 APK_TEST_PACKAGE = "figlet"
 PING_TARGET = "1.1.1.1"
 DNS_TEST_HOSTNAME = "one.one.one.one"
+LAUNCHER_STOP_SIGNALS = (signal.SIGTERM, signal.SIGKILL)
+VM_EXIT_TIMEOUT_SECONDS = 15.0
+PROCESS_POLL_SECONDS = 0.1
 
 
 def run_guest(
@@ -131,6 +137,71 @@ def run_true_with_dropbear_shim(
             archive.write(agent_microvm.pack_directory_initramfs(overlay_path))
         shutil.copyfile(source.prepare_marker_path, target.prepare_marker_path)
         return run_guest(("true",), timeout=timeout)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ProcessEntry:
+    """Parent id and command line of a live process."""
+
+    ppid: int
+    argv: tuple[str, ...]
+
+
+def live_processes() -> dict[int, ProcessEntry]:
+    """Map the id of every live, non-zombie process to its entry."""
+    processes: dict[int, ProcessEntry] = {}
+    for proc_path in Path("/proc").glob("[0-9]*"):
+        try:
+            stat = (proc_path / "stat").read_text(encoding="utf-8", errors="replace")
+            cmdline = (proc_path / "cmdline").read_text(
+                encoding="utf-8", errors="replace"
+            )
+        except (FileNotFoundError, ProcessLookupError):
+            # The process exited during the scan.
+            continue
+        state, ppid = stat[stat.rindex(")") + 2 :].split()[:2]
+        if state != "Z":
+            processes[int(proc_path.name)] = ProcessEntry(
+                int(ppid), tuple(cmdline.split("\0")[:-1])
+            )
+    return processes
+
+
+def vm_processes(launcher_pid: int) -> dict[int, str]:
+    """Map the id of each process serving a launcher's VM to its executable name."""
+    processes = live_processes()
+    vm_pids: set[int] = set()
+    pending = [launcher_pid]
+    while pending:
+        parent_pid = pending.pop()
+        children = [pid for pid, entry in processes.items() if entry.ppid == parent_pid]
+        vm_pids.update(children)
+        pending.extend(children)
+    [ssh_argv] = [
+        processes[pid].argv for pid in vm_pids if processes[pid].argv[:1] == ("ssh",)
+    ]
+    ssh_host_port = ssh_argv[ssh_argv.index("-p") + 1]
+    forward = f"127.0.0.1/{ssh_host_port}:{agent_microvm.GUEST_SSH_TCP_PORT}"
+    # passt detaches from QEMU, so only its SSH forward ties it to this VM.
+    [passt_pid] = [pid for pid, entry in processes.items() if forward in entry.argv]
+    vm_pids.add(passt_pid)
+    return {pid: Path(processes[pid].argv[0]).name for pid in vm_pids}
+
+
+def surviving_processes(pids: dict[int, str], timeout: float) -> dict[int, str]:
+    """Wait up to timeout for the processes to exit, returning those still alive."""
+    deadline = time.monotonic() + timeout
+    while True:
+        alive = {pid: pids[pid] for pid in pids.keys() & live_processes().keys()}
+        if not alive or time.monotonic() >= deadline:
+            return alive
+        time.sleep(PROCESS_POLL_SECONDS)
+
+
+def kill_processes(pids: dict[int, str]) -> None:
+    """Send SIGKILL to each of the processes still alive."""
+    for pid in surviving_processes(pids, 0):
+        os.kill(pid, signal.SIGKILL)
 
 
 @unittest.skipUnless(INTEGRATION_ENABLED, SKIP_REASON)
@@ -329,6 +400,55 @@ class MicrovmIntegrationTests(unittest.TestCase):
         for outcome in outcomes:
             with self.subTest(stderr=outcome.stderr):
                 self.assertEqual(outcome.returncode, 0)
+
+    def signal_ready_launcher(
+        self, signum: signal.Signals, *, suspend_qemu: bool = False
+    ) -> dict[int, str]:
+        """Boot a VM idling in a guest command, optionally suspend QEMU, send signum to the launcher, and return the VM processes."""
+        with subprocess.Popen(
+            [sys.executable, str(SCRIPT_PATH), "sh", "-c", "printf x; exec sleep 600"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        ) as launcher:
+            try:
+                assert launcher.stdout is not None
+                readable, _, _ = select.select(
+                    [launcher.stdout], [], [], GUEST_RUN_TIMEOUT_SECONDS
+                )
+                if not readable:
+                    raise TimeoutError("Timed out waiting for the guest command")
+                self.assertEqual(launcher.stdout.read(1), b"x")
+                vm_pids = vm_processes(launcher.pid)
+                self.addCleanup(kill_processes, vm_pids)
+                if suspend_qemu:
+                    [qemu_pid] = [
+                        pid
+                        for pid, name in vm_pids.items()
+                        if name == "qemu-system-x86_64"
+                    ]
+                    os.kill(qemu_pid, signal.SIGSTOP)
+                launcher.send_signal(signum)
+                launcher.wait(timeout=VM_EXIT_TIMEOUT_SECONDS)
+            finally:
+                launcher.kill()
+        return vm_pids
+
+    def test_signaled_launcher_stops_vm(self) -> None:
+        """Stop every VM process once the launcher dies from a signal, uncatchable ones included."""
+        for signum in LAUNCHER_STOP_SIGNALS:
+            with self.subTest(signal=signum.name):
+                vm_pids = self.signal_ready_launcher(signum)
+
+                self.assertEqual(
+                    surviving_processes(vm_pids, VM_EXIT_TIMEOUT_SECONDS), {}
+                )
+
+    def test_killed_launcher_stops_suspended_qemu(self) -> None:
+        """Stop every VM process once the launcher is killed while QEMU is suspended."""
+        vm_pids = self.signal_ready_launcher(signal.SIGKILL, suspend_qemu=True)
+
+        self.assertEqual(surviving_processes(vm_pids, VM_EXIT_TIMEOUT_SECONDS), {})
 
 
 if __name__ == "__main__":

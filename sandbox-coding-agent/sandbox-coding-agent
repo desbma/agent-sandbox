@@ -17,16 +17,20 @@ import contextlib
 import dataclasses
 import enum
 import grp
+import ipaddress
 import os
 import pwd
 import re
 import shlex
 import shutil
+import socket
 import string
 import subprocess
 import sys
 import tempfile
 import typing
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 
@@ -559,6 +563,25 @@ def fatal_error(msg: str) -> typing.NoReturn:
     sys.exit(1)
 
 
+def host_proxy_env(proxies: dict[str, str]) -> dict[str, str]:
+    """Return the sandbox variables sending HTTP and HTTPS traffic through the host's proxies, none when the host exempts every host, exiting if one is on host loopback."""
+    if proxies.get("no") == "*":
+        return {}
+    env = {
+        f"{scheme}_proxy": url
+        for scheme, url in proxies.items()
+        if scheme in ("http", "https")
+    }
+    for name, url in env.items():
+        infos = socket.getaddrinfo(urllib.parse.urlsplit(url).hostname, None)
+        addresses = [ipaddress.ip_address(info[4][0]) for info in infos]
+        if any(address.is_loopback or address.is_unspecified for address in addresses):
+            fatal_error(f"Sandbox cannot reach host loopback proxy ({name})")
+    if env:
+        env["no_proxy"] = ",".join(filter(None, (proxies.get("no"), LOOPBACK_NO_PROXY)))
+    return env
+
+
 def prompt_bool(msg: str, *, default: bool = False) -> bool:
     """Prompt the user with a boolean question."""
     if not sys.stdin.isatty():
@@ -842,19 +865,33 @@ PROXY_PORT = "8085"
 PROXY_ADDRESS = f"127.0.0.1:{PROXY_PORT}"
 GH_PLACEHOLDER_TOKEN = "agent-proxy-placeholder"
 PROXY_ACTIVE = PROXY_CA_BUNDLE.is_file()
-PROXY_MOUNTS: list[Mount] = (
-    [Mount(PROXY_CA_BUNDLE, MountKind.BIND_RO)] if PROXY_ACTIVE else []
+# CA bundle sandbox clients trust: agent-proxy's when it runs, else the one the host's SSL_CERT_FILE names, if any
+TRUSTED_CA_BUNDLE: Path | None = (
+    PROXY_CA_BUNDLE
+    if PROXY_ACTIVE
+    else Path(os.environ["SSL_CERT_FILE"])
+    if "SSL_CERT_FILE" in os.environ
+    else None
 )
+PROXY_MOUNTS: list[Mount] = (
+    [] if TRUSTED_CA_BUNDLE is None else [Mount(TRUSTED_CA_BUNDLE, MountKind.BIND_RO)]
+)
+# no_proxy entries keeping sandbox loopback traffic off proxies
+LOOPBACK_NO_PROXY = "127.0.0.1,localhost"
+HOST_PROXIES = urllib.request.getproxies_environment()
+# agent-proxy carries HTTPS, chaining it to the host's HTTPS proxy, and the host's other proxies serve the sandbox directly
 PROXY_ENV: dict[str, str] = (
     {
         "GH_TOKEN": GH_PLACEHOLDER_TOKEN,
         "HTTPS_PROXY": f"http://{PROXY_ADDRESS}",
-        "NO_PROXY": "127.0.0.1,localhost",
-        "SSL_CERT_FILE": str(PROXY_CA_BUNDLE),
+        "NO_PROXY": LOOPBACK_NO_PROXY,
     }
+    | host_proxy_env(
+        {scheme: url for scheme, url in HOST_PROXIES.items() if scheme != "https"}
+    )
     if PROXY_ACTIVE
-    else {}
-)
+    else host_proxy_env(HOST_PROXIES)
+) | ({} if TRUSTED_CA_BUNDLE is None else {"SSL_CERT_FILE": str(TRUSTED_CA_BUNDLE)})
 
 # host xdg-open forwarding
 UNJAIL_XDG_OPEN = shutil.which("unjail-xdg-open")

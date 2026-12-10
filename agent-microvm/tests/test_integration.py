@@ -1,6 +1,7 @@
 """Boot real microVMs to exercise networking, package install, and shares."""
 
 import concurrent.futures
+import contextlib
 import dataclasses
 import importlib.machinery
 import importlib.util
@@ -9,14 +10,18 @@ import select
 import shlex
 import shutil
 import signal
+import socketserver
+import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import unittest.mock
+import urllib.parse
 import uuid
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
 from pathlib import Path
 
 SCRIPT_PATH = Path(__file__).resolve().parent.parent / "agent-microvm"
@@ -44,12 +49,23 @@ DNS_TEST_HOSTNAME = "one.one.one.one"
 LAUNCHER_STOP_SIGNALS = (signal.SIGTERM, signal.SIGKILL)
 VM_EXIT_TIMEOUT_SECONDS = 15.0
 PROCESS_POLL_SECONDS = 0.1
+MIRROR_HOST = urllib.parse.urlsplit(agent_microvm.ALPINE_CDN).hostname
+# the first package index apk update downloads
+APK_INDEX_REQUEST = (
+    f"GET /alpine/{agent_microvm.ALPINE_BRANCH}/main/{agent_microvm.ALPINE_ARCH}"
+    "/APKINDEX.tar.gz HTTP/1.1"
+)
+# bound on a guest apk update, ending it before the launcher's timeout when it bypasses the proxy
+APK_UPDATE_TIMEOUT_SECONDS = 5
+ESTABLISHED = b"HTTP/1.1 200 Connection established\r\n\r\n"
+UNAVAILABLE = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 
 
 def run_guest(
     command: Sequence[str],
     cwd: Path | None = None,
     timeout: float = GUEST_RUN_TIMEOUT_SECONDS,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Boot a throwaway VM, run command in the guest, and return its result.
 
@@ -59,6 +75,7 @@ def run_guest(
     return subprocess.run(
         [sys.executable, str(SCRIPT_PATH), *command],
         cwd=cwd,
+        env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -84,6 +101,78 @@ def run_guest_outcome(command: Sequence[str], timeout: float) -> GuestOutcome:
         # None when nothing reached stderr before the timeout
         return GuestOutcome(None, (error.stderr or b"").decode())
     return GuestOutcome(result.returncode, result.stderr)
+
+
+class InterceptingProxy(socketserver.ThreadingTCPServer):
+    """HTTPS proxy stand-in on loopback, recording the first request line of each tunnel it decrypts."""
+
+    daemon_threads = True
+    block_on_close = False
+
+    def __init__(self, context: ssl.SSLContext) -> None:
+        """Listen on an ephemeral loopback port, its tunnels decrypted with context."""
+        super().__init__(("127.0.0.1", 0), InterceptingHandler)
+        self.context = context
+        self.requests: list[str] = []
+
+    def handle_error(self, request: object, client_address: object) -> None:
+        """Ignore a handler error, such as a client refusing the certificate."""
+
+
+class InterceptingHandler(socketserver.StreamRequestHandler):
+    """Answer of the intercepting proxy to one CONNECT tunnel request."""
+
+    def handle(self) -> None:
+        """Answer the CONNECT request, then decrypt the tunnel and read its first request line."""
+        server = self.server
+        assert isinstance(server, InterceptingProxy)
+        while self.rfile.readline() not in {b"\r\n", b""}:
+            pass
+        self.wfile.write(ESTABLISHED)
+        with server.context.wrap_socket(self.connection, server_side=True) as tunnel:
+            server.requests.append(tunnel.makefile("rb").readline().decode().rstrip())
+            tunnel.sendall(UNAVAILABLE)
+
+
+@contextlib.contextmanager
+def intercepting_proxy(work: Path) -> Generator[tuple[InterceptingProxy, Path]]:
+    """Run an intercepting proxy stand-in holding a fresh certificate for the Alpine mirror, yielding it and the certificate."""
+    certificate = work / "mirror.crt"
+    key = work / "mirror.key"
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
+            "-noenc",
+            "-keyout",
+            str(key),
+            "-out",
+            str(certificate),
+            "-days",
+            "1",
+            "-subj",
+            f"/CN={MIRROR_HOST}",
+            "-addext",
+            f"subjectAltName=DNS:{MIRROR_HOST}",
+        ],
+        capture_output=True,
+        check=True,
+    )
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(certificate, key)
+    with InterceptingProxy(context) as proxy:
+        thread = threading.Thread(target=proxy.serve_forever)
+        thread.start()
+        try:
+            yield proxy, certificate
+        finally:
+            proxy.shutdown()
+            thread.join()
 
 
 def parse_cpu_range_list(spec: str) -> set[int]:
@@ -313,6 +402,28 @@ class MicrovmIntegrationTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0)
         self.assertTrue(result.stdout.strip())
+
+    def test_apk_goes_through_host_loopback_proxy_trusting_host_ca_bundle(self) -> None:
+        """Run apk as root through an intercepting proxy on host loopback, with the host's CA bundle."""
+        environment = {
+            name: value
+            for name, value in os.environ.items()
+            if not name.lower().endswith("_proxy")
+        }
+        with (
+            tempfile.TemporaryDirectory() as work_dir,
+            intercepting_proxy(Path(work_dir)) as (proxy, certificate),
+        ):
+            run_guest(
+                ("timeout", str(APK_UPDATE_TIMEOUT_SECONDS), "sudo", "apk", "update"),
+                env=environment
+                | {
+                    "HTTPS_PROXY": f"http://127.0.0.1:{proxy.server_address[1]}",
+                    "SSL_CERT_FILE": str(certificate),
+                },
+            )
+
+        self.assertIn(APK_INDEX_REQUEST, proxy.requests)
 
     def test_bwrap_switches_root_as_user_and_root(self) -> None:
         """Run bwrap, which pivots into a new root, as the user and under sudo."""

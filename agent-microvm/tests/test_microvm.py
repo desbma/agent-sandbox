@@ -42,6 +42,7 @@ CONSOLE_LOG_PATH = RUNTIME_DIR / "console.log"
 SSH_PRIVATE_KEY_PATH = RUNTIME_DIR / "id_ed25519"
 SSH_HOST_PORT = 49152
 DNS_FORWARD_TARGET = "127.0.0.53"
+CA_BUNDLE_PATH = Path("/run/agent-proxy/ca-bundle.crt")
 PUBLIC_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAExampleKeyData comment"
 MEMORY_MIB = 1024
 CPU_TOPOLOGY = agent_microvm.CpuTopology(sockets=1, cores=16, threads=2)
@@ -97,7 +98,9 @@ def workspace_share(*, readonly: bool = False) -> agent_microvm.VirtiofsShare:
 
 
 def sample_microvm_config(
-    public_key: str = PUBLIC_KEY, dns_forward_target: str | None = DNS_FORWARD_TARGET
+    public_key: str = PUBLIC_KEY,
+    dns_forward_target: str | None = DNS_FORWARD_TARGET,
+    ca_bundle_path: Path | None = None,
 ) -> agent_microvm.MicrovmConfig:
     """Build a microvm configuration for command-builder tests."""
     return agent_microvm.MicrovmConfig(
@@ -106,6 +109,7 @@ def sample_microvm_config(
         usr_squashfs_path=USR_SQUASHFS_PATH,
         passt_path=PASST_PATH,
         dns_forward_target=dns_forward_target,
+        ca_bundle_path=ca_bundle_path,
         memory_mib=MEMORY_MIB,
         cpu_topology=CPU_TOPOLOGY,
         shares=(workspace_share(),),
@@ -195,6 +199,32 @@ class MicrovmCommandTests(unittest.TestCase):
         self.assertIn(f"dns={agent_microvm.GUEST_DNS_FALLBACK}", netdev)
         self.assertNotIn("dns-forward=", netdev)
         self.assertNotIn("dns-host=", netdev)
+
+    def test_qemu_command_maps_host_loopback_for_guest(self) -> None:
+        """Redirect the guest's connections to the host loopback address to the host's loopback."""
+        command = agent_microvm.build_qemu_command(sample_microvm_config())
+        netdev = command[command.index("-netdev") + 1]
+
+        self.assertIn(
+            f"map-host-loopback={agent_microvm.GUEST_HOST_LOOPBACK_ADDR}", netdev
+        )
+
+    def test_qemu_command_passes_ca_bundle_through_fw_cfg(self) -> None:
+        """Hand the host's CA bundle to the guest as a firmware configuration file."""
+        command = agent_microvm.build_qemu_command(
+            sample_microvm_config(ca_bundle_path=CA_BUNDLE_PATH)
+        )
+
+        self.assertEqual(
+            command[command.index("-fw_cfg") + 1],
+            f"name={agent_microvm.CA_BUNDLE_FW_CFG_NAME},file={CA_BUNDLE_PATH}",
+        )
+
+    def test_qemu_command_omits_fw_cfg_without_ca_bundle(self) -> None:
+        """Pass no firmware configuration file when the host sets no CA bundle."""
+        command = agent_microvm.build_qemu_command(sample_microvm_config())
+
+        self.assertNotIn("-fw_cfg", command)
 
     def test_qemu_command_embeds_ssh_public_key_in_kernel_cmdline(self) -> None:
         """Embed the SSH public key in the kernel cmdline as a space-free base64 value."""
@@ -308,6 +338,38 @@ class MicrovmCommandTests(unittest.TestCase):
                 agent_microvm.forwarded_environment(),
                 (("LANG", "en_US.UTF-8"), ("LC_ALL", "C")),
             )
+
+    def test_forwarded_environment_points_loopback_proxies_at_host(self) -> None:
+        """Forward the proxy variables, their host loopback addresses replaced by the guest's way to host loopback."""
+        host = agent_microvm.GUEST_HOST_LOOPBACK_ADDR
+        environment = {
+            "HTTPS_PROXY": "http://127.0.0.1:8085",
+            "https_proxy": "http://proxy-user:proxy-password@localhost:8080",
+            "http_proxy": "http://[::1]:8080",
+            "HTTP_PROXY": "http://proxy.example:8080",
+            "NO_PROXY": "127.0.0.1,localhost",
+            "SSL_CERT_FILE": str(CA_BUNDLE_PATH),
+        }
+        with unittest.mock.patch.dict(os.environ, environment, clear=True):
+            forwarded = dict(agent_microvm.forwarded_environment())
+
+        self.assertEqual(
+            forwarded,
+            {
+                "HTTPS_PROXY": f"http://{host}:8085",
+                "https_proxy": f"http://proxy-user:proxy-password@{host}:8080",
+                "http_proxy": f"http://{host}:8080",
+                "HTTP_PROXY": "http://proxy.example:8080",
+                "NO_PROXY": "127.0.0.1,localhost",
+            },
+        )
+
+    def test_guest_proxy_url_points_unspecified_address_at_host(self) -> None:
+        """Point a proxy on the unspecified address, which reaches host loopback, at the guest's way to host loopback."""
+        self.assertEqual(
+            agent_microvm.guest_proxy_url("http://0.0.0.0:8080"),
+            f"http://{agent_microvm.GUEST_HOST_LOOPBACK_ADDR}:8080",
+        )
 
     def test_builds_rootless_virtiofsd_command(self) -> None:
         """Build a rootless Rust virtiofsd command mapping guest root to the host user."""
@@ -619,7 +681,9 @@ class MicrovmCommandTests(unittest.TestCase):
             self.assertTrue(group[-1].startswith(f"{agent_microvm.GUEST_USER_NAME}:x:"))
             self.assertEqual(
                 sudoers_path.read_text(encoding="utf-8"),
-                f"{agent_microvm.GUEST_USER_NAME} ALL=(ALL) NOPASSWD: ALL\n",
+                f"{agent_microvm.GUEST_USER_NAME} ALL=(ALL) NOPASSWD: ALL\n"
+                f'Defaults:{agent_microvm.GUEST_USER_NAME} env_keep += "http_proxy https_proxy'
+                ' HTTP_PROXY HTTPS_PROXY no_proxy NO_PROXY SSL_CERT_FILE"\n',
             )
             self.assertEqual(stat.S_IMODE(sudoers_path.stat().st_mode), 0o440)
 
@@ -946,6 +1010,21 @@ class MicrovmCommandTests(unittest.TestCase):
 
         self.assertIn(f"mkdir -p {mountpoint}", script)
         self.assertIn(f"mount_share exchange {mountpoint}\n", script)
+
+    def test_guest_init_installs_host_ca_bundle(self) -> None:
+        """Generate guest init that copies the CA bundle the host hands over, readable by the user, and trusts it in login shells once copied."""
+        script = agent_microvm.guest_init_script()
+        handed_over = f"/sys/firmware/qemu_fw_cfg/by_name/{agent_microvm.CA_BUNDLE_FW_CFG_NAME}/raw"
+        bundle = agent_microvm.GUEST_CA_BUNDLE_PATH
+
+        self.assertIn("modprobe qemu_fw_cfg", script)
+        self.assertIn(
+            f"ca_bundle={handed_over}\n"
+            f"if [ -r $ca_bundle ] && cat $ca_bundle > {bundle}; then\n"
+            f"    echo 'export SSL_CERT_FILE={bundle}' > /etc/profile.d/host-ca-bundle.sh\n"
+            "fi\n",
+            script,
+        )
 
     def test_guest_init_ignores_host_runtime_dir(self) -> None:
         """Generate identical guest init whatever the host runtime directory is."""

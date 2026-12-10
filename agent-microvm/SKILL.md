@@ -74,6 +74,7 @@ The command or shell starts in `/home/user/workspace`, the guest's view of the c
 - Alpine Linux 3.24, `x86_64`.
 - Login user `user` (uid 1000), passwordless `sudo` to root.
 - Network access is available (DHCP, outbound to the internet).
+- The host's proxy variables (`http_proxy`, `https_proxy`, `no_proxy`, in either case) and `SSL_CERT_FILE` carry over to the session and through `sudo`. A proxy on host loopback is reached at `192.0.2.10`, which the guest's network maps to the host's loopback.
 
 ## Running glibc binaries
 

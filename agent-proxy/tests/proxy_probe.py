@@ -1,6 +1,6 @@
 """Check how agent-proxy handles the tunnels a client asks for, and the GitHub API requests it intercepts in them.
 
-Run inside private user, mount and network namespaces: unshare -rnm python3 proxy_probe.py AGENT_PROXY HOST PORT SCENARIO
+Run inside private user, mount and network namespaces: unshare -rnm python3 proxy_probe.py AGENT_PROXY HOST PORT SCENARIO ROUTE
 """
 
 import collections.abc
@@ -11,15 +11,22 @@ import http.client
 import os
 import select
 import socket
+import socketserver
 import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
 # address standing in for a remote upstream server: not loopback, yet local to the namespace
 UPSTREAM = "192.0.2.1"
+# address and port standing in for a remote parent proxy the proxy chains to
+PARENT = "192.0.2.2"
+PARENT_PORT = 8080
+# parent proxy answer establishing a tunnel
+ESTABLISHED = b"HTTP/1.1 200 Connection established\r\n\r\n"
 SETUP_TIMEOUT_SECONDS = 10.0
 POLL_SECONDS = 0.1
 # time within which a dead tunnel closes and beyond which a healthy one stays open
@@ -30,6 +37,8 @@ GREETING = b"greeting\r\n"
 # endpoint whose requests the proxy intercepts, served by the upstream address
 API_HOST = "api.github.com"
 API_PORT = 443
+# directory of the socket glibc asks for cached host names before reading /etc/hosts
+NSCD_DIRECTORY = Path("/var/run/nscd")
 # GitHub token the proxy reads from its credentials
 TOKEN = "probe-token"
 # the two parts of the request body
@@ -50,14 +59,79 @@ class Scenario(enum.StrEnum):
     UNACKNOWLEDGED = "unacknowledged"
 
 
+class Route(enum.StrEnum):
+    """Path the proxy's upstream connections take."""
+
+    DIRECT = "direct"
+    PARENT = "parent"
+
+
+class ParentProxy(socketserver.ThreadingTCPServer):
+    """Parent proxy relaying the CONNECT tunnels it is asked for, and recording their targets."""
+
+    daemon_threads = True
+    # tunnels whose path died never end: leave their threads behind
+    block_on_close = False
+
+    def __init__(self) -> None:
+        """Listen on the parent proxy address."""
+        super().__init__((PARENT, PARENT_PORT), TunnelHandler)
+        self.targets: list[str] = []
+
+
+class TunnelHandler(socketserver.BaseRequestHandler):
+    """Relay of one CONNECT tunnel to its target."""
+
+    def handle(self) -> None:
+        """Read the tunnel request, record its target, connect to it, and relay bytes both ways."""
+        server = self.server
+        assert isinstance(server, ParentProxy)
+        head = receive_until(self.request, b"", b"\r\n\r\n")
+        target = head.split(b" ", 2)[1].decode()
+        server.targets.append(target)
+        host, _, port = target.rpartition(":")
+        with socket.create_connection((host.strip("[]"), int(port))) as upstream:
+            self.request.sendall(ESTABLISHED)
+            relay(self.request, upstream)
+
+
+def relay(client: socket.socket, upstream: socket.socket) -> None:
+    """Copy bytes both ways between client and upstream until either closes."""
+    peers = {client: upstream, upstream: client}
+    while True:
+        readable, _, _ = select.select(list(peers), [], [])
+        for sock in readable:
+            data = sock.recv(4096)
+            if not data:
+                return
+            peers[sock].sendall(data)
+
+
+@contextlib.contextmanager
+def running_parent_proxy() -> collections.abc.Generator[ParentProxy]:
+    """Run the parent proxy until the context exits."""
+    with ParentProxy() as parent:
+        threading.Thread(target=parent.serve_forever, daemon=True).start()
+        try:
+            yield parent
+        finally:
+            parent.shutdown()
+
+
 @contextlib.contextmanager
 def running_proxy(
-    agent_proxy: str, address: tuple[str, int], work: Path
+    agent_proxy: str, address: tuple[str, int], work: Path, route: Route
 ) -> collections.abc.Generator[None]:
-    """Run agent-proxy with its state and credentials in work, until the context exits."""
-    env = os.environ | dict.fromkeys(
+    """Run agent-proxy with its state and credentials in work, and its upstream connections taking route, until the context exits."""
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if not name.lower().endswith("_proxy")
+    } | dict.fromkeys(
         ("XDG_DATA_HOME", "RUNTIME_DIRECTORY", "CREDENTIALS_DIRECTORY"), str(work)
     )
+    if route is Route.PARENT:
+        env["https_proxy"] = f"http://{PARENT}:{PARENT_PORT}"
     with subprocess.Popen(
         [agent_proxy],
         env=env,
@@ -114,8 +188,12 @@ def run_command(command: collections.abc.Sequence[str]) -> None:
 
 
 def configure_namespace() -> None:
-    """Bring up the namespace's loopback interface, with the upstream address on it."""
-    for command in ("ip link set lo up", f"ip addr add {UPSTREAM}/32 dev lo"):
+    """Bring up the namespace's loopback interface with the test service addresses."""
+    for command in (
+        "ip link set lo up",
+        f"ip addr add {UPSTREAM}/32 dev lo",
+        f"ip addr add {PARENT}/32 dev lo",
+    ):
         run_command(command.split())
 
 
@@ -136,6 +214,8 @@ def resolve_api_host(work: Path) -> None:
     hosts = work / "hosts"
     hosts.write_text(f"127.0.0.1 localhost\n::1 localhost\n{UPSTREAM} {API_HOST}\n")
     run_command(["mount", "--bind", str(hosts), "/etc/hosts"])
+    if NSCD_DIRECTORY.is_dir():
+        run_command(["mount", "-t", "tmpfs", "tmpfs", str(NSCD_DIRECTORY)])
     addresses = {info[4][0] for info in socket.getaddrinfo(API_HOST, API_PORT)}
     if addresses != {UPSTREAM}:
         raise RuntimeError(
@@ -264,10 +344,12 @@ def check_interception(
 
 
 def check_upstream_fate(
-    proxy: tuple[str, int], upstream: socket.socket, scenario: Scenario
+    proxy: tuple[str, int], upstream: socket.socket, scenario: Scenario, route: Route
 ) -> None:
-    """Check that the proxy closes an established silent tunnel only if its upstream path died."""
+    """Check that the proxy closes an established silent tunnel only if the path of its upstream connection died."""
     upstream_port = upstream.getsockname()[1]
+    # the proxy's own upstream connection ends at the parent proxy, if any
+    path_port = PARENT_PORT if route is Route.PARENT else upstream_port
     with open_tunnel(proxy, f"{UPSTREAM}:{upstream_port}") as client:
         # the upstream reads the first bytes without answering
         client.sendall(b"request")
@@ -280,7 +362,7 @@ def check_upstream_fate(
                 connection.sendall(b"response")
                 assert client.recv(64) == b"response"
             else:
-                drop_packets(upstream_port)
+                drop_packets(path_port)
                 if scenario is Scenario.UNACKNOWLEDGED:
                     client.sendall(b"close")
                 client.settimeout(CLOSE_DEADLINE_SECONDS)
@@ -288,10 +370,29 @@ def check_upstream_fate(
                 assert data == b"", data
 
 
+def run_scenario(
+    proxy: tuple[str, int],
+    upstream: socket.socket,
+    work: Path,
+    scenario: Scenario,
+    route: Route,
+) -> None:
+    """Run the checks of scenario against the running proxy."""
+    if scenario is Scenario.LOOPBACK_REFUSAL:
+        check_loopback_refusal(proxy, upstream)
+    elif scenario is Scenario.SERVER_GREETING:
+        check_server_greeting(proxy, upstream)
+    elif scenario is Scenario.INTERCEPTION:
+        check_interception(proxy, upstream, work)
+    else:
+        check_upstream_fate(proxy, upstream, scenario, route)
+
+
 def main() -> None:
     """Run a scenario against a fresh proxy and check how the proxy handles its tunnel."""
     agent_proxy, host, port = sys.argv[1:4]
     scenario = Scenario(sys.argv[4])
+    route = Route(sys.argv[5])
     proxy = (host, int(port))
     socket.setdefaulttimeout(SETUP_TIMEOUT_SECONDS)
     configure_namespace()
@@ -299,19 +400,21 @@ def main() -> None:
     with (
         socket.create_server((UPSTREAM, upstream_port)) as upstream,
         tempfile.TemporaryDirectory() as work_dir,
+        running_parent_proxy() as parent,
     ):
         work = Path(work_dir)
         if scenario is Scenario.INTERCEPTION:
             prepare_interception(work)
-        with running_proxy(agent_proxy, proxy, work):
-            if scenario is Scenario.LOOPBACK_REFUSAL:
-                check_loopback_refusal(proxy, upstream)
-            elif scenario is Scenario.SERVER_GREETING:
-                check_server_greeting(proxy, upstream)
-            elif scenario is Scenario.INTERCEPTION:
-                check_interception(proxy, upstream, work)
-            else:
-                check_upstream_fate(proxy, upstream, scenario)
+        with running_proxy(agent_proxy, proxy, work, route):
+            run_scenario(proxy, upstream, work, scenario, route)
+        expected = (
+            f"{API_HOST}:{API_PORT}"
+            if scenario is Scenario.INTERCEPTION
+            else f"{UPSTREAM}:{upstream.getsockname()[1]}"
+        )
+        assert parent.targets == ([expected] if route is Route.PARENT else []), (
+            parent.targets
+        )
 
 
 if __name__ == "__main__":

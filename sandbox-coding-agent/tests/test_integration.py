@@ -2,6 +2,7 @@
 
 import collections.abc
 import concurrent.futures
+import contextlib
 import dataclasses
 import errno
 import grp
@@ -13,9 +14,11 @@ import re
 import select
 import shutil
 import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -54,6 +57,13 @@ FORWARDED_PORTS = range(18000, 18100)
 # ports pasta's default automatic forwarding covers, outside the launcher's forwarded ones
 UNFORWARDED_PORTS = range(20000, 30000)
 POLL_SECONDS = 0.1
+AGENT_PROXY_PATH = Path(__file__).resolve().parents[2] / "agent-proxy/agent-proxy"
+# address the microVM setup puts on host loopback, for the host proxy stand-in
+HOST_PROXY_ADDRESS = "192.0.2.2"
+# tunnel target no route leads to, which only the host proxy stand-in answers for
+UNROUTED_TARGET = "192.0.2.1:443"
+# proxy answer establishing a tunnel
+ESTABLISHED = b"HTTP/1.1 200 Connection established\r\n\r\n"
 
 
 def setUpModule() -> None:
@@ -194,6 +204,89 @@ def read_greeting(
         except ConnectionRefusedError:
             time.sleep(POLL_SECONDS)
     return None
+
+
+def tunnel_greeting(target: str) -> str:
+    """Return what the host proxy stand-in sends through a tunnel to target."""
+    return f"tunnel to {target}\n"
+
+
+class HostProxyStandIn(socketserver.ThreadingTCPServer):
+    """Host proxy answering every CONNECT tunnel request itself, and recording the requested targets."""
+
+    daemon_threads = True
+
+    def __init__(self) -> None:
+        """Listen on a free port of the host proxy address."""
+        super().__init__((HOST_PROXY_ADDRESS, 0), TunnelGreeter)
+        self.targets: list[str] = []
+
+    def url(self) -> str:
+        """Return the proxy URL of the stand-in."""
+        return f"http://{HOST_PROXY_ADDRESS}:{self.server_address[1]}"
+
+
+class TunnelGreeter(socketserver.StreamRequestHandler):
+    """Answer of the host proxy stand-in to one CONNECT tunnel request."""
+
+    def handle(self) -> None:
+        """Record the target of the tunnel request, establish the tunnel, and greet the client through it."""
+        server = self.server
+        assert isinstance(server, HostProxyStandIn)
+        target = self.rfile.readline().split()[1].decode()
+        while self.rfile.readline() not in (b"\r\n", b""):
+            pass
+        server.targets.append(target)
+        self.wfile.write(ESTABLISHED + tunnel_greeting(target).encode())
+
+
+@contextlib.contextmanager
+def running_host_proxy() -> collections.abc.Generator[HostProxyStandIn]:
+    """Run the host proxy stand-in until the context exits."""
+    with HostProxyStandIn() as proxy:
+        thread = threading.Thread(target=proxy.serve_forever)
+        thread.start()
+        try:
+            yield proxy
+        finally:
+            proxy.shutdown()
+            thread.join()
+
+
+@contextlib.contextmanager
+def running_agent_proxy(
+    fixture: SandboxFixture, parent_url: str
+) -> collections.abc.Generator[None]:
+    """Run agent-proxy with its state in the fixture, chained to the parent proxy at parent_url, until the context exits."""
+    runtime_dir = fixture.runtime_dir / "agent-proxy"
+    credentials_dir = fixture.root / "credentials"
+    runtime_dir.mkdir()
+    credentials_dir.mkdir()
+    env = {
+        "PATH": os.environ["PATH"],
+        "XDG_DATA_HOME": str(fixture.data_home),
+        "RUNTIME_DIRECTORY": str(runtime_dir),
+        "CREDENTIALS_DIRECTORY": str(credentials_dir),
+        "https_proxy": parent_url,
+    }
+    with subprocess.Popen(
+        [AGENT_PROXY_PATH],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=None,
+    ) as proxy:
+        try:
+            deadline = time.monotonic() + LAUNCH_TIMEOUT_SECONDS
+            while not (runtime_dir / "ca-bundle.crt").is_file():
+                if (proxy.poll() is not None) or (time.monotonic() > deadline):
+                    raise RuntimeError(
+                        f"No CA bundle published by agent-proxy (exit status {proxy.returncode})"
+                    )
+                time.sleep(POLL_SECONDS)
+            yield
+        finally:
+            proxy.terminate()
 
 
 class SandboxTestCase(unittest.TestCase):
@@ -893,6 +986,59 @@ class NetworkTests(SandboxTestCase):
             )
 
         self.assertEqual(outcome, ("ok", SERVER_GREETING))
+
+
+class HostProxyTests(SandboxTestCase):
+    """Tests of the sandbox's traffic through the host's proxy, directly or chained by agent-proxy."""
+
+    def test_host_proxy_used_without_agent_proxy(self) -> None:
+        """Tunnel through the host's proxy, keeping loopback off it, when agent-proxy does not run."""
+        with running_host_proxy() as proxy:
+            report = self.run_probe(
+                [
+                    Op("tunnel", OpKind.PROXY_TUNNEL, UNROUTED_TARGET),
+                    Op("no_proxy", OpKind.ENV, "no_proxy"),
+                ],
+                agent="claude",
+                extra_env={"https_proxy": proxy.url(), "no_proxy": "internal.test"},
+            )
+
+        self.assertEqual(report["tunnel"], tunnel_greeting(UNROUTED_TARGET))
+        self.assertEqual(report["no_proxy"], "internal.test,127.0.0.1,localhost")
+        self.assertEqual(proxy.targets, [UNROUTED_TARGET])
+
+    def test_agent_proxy_chains_to_host_proxy(self) -> None:
+        """Tunnel through agent-proxy, which chains to the host's proxy, the sandbox only seeing agent-proxy."""
+        with (
+            running_host_proxy() as proxy,
+            running_agent_proxy(self.fixture, proxy.url()),
+        ):
+            report = self.run_probe(
+                [
+                    Op("tunnel", OpKind.PROXY_TUNNEL, UNROUTED_TARGET),
+                    Op("HTTPS_PROXY", OpKind.ENV, "HTTPS_PROXY"),
+                    Op("https_proxy", OpKind.ENV, "https_proxy"),
+                ],
+                agent="claude",
+                extra_env={"https_proxy": proxy.url()},
+            )
+
+        self.assertEqual(report["tunnel"], tunnel_greeting(UNROUTED_TARGET))
+        self.assertEqual(report["HTTPS_PROXY"], f"http://127.0.0.1:{PROXY_PORT}")
+        self.assertIsNone(report["https_proxy"])
+        self.assertEqual(proxy.targets, [UNROUTED_TARGET])
+
+    def test_host_proxy_on_loopback_refused(self) -> None:
+        """Refuse to launch when the host's proxy is on host loopback and agent-proxy does not run."""
+        result = self.run_launcher(
+            agent="claude", extra_env={"https_proxy": "http://127.0.0.1:8080"}
+        )
+
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(
+            result.stderr,
+            "sandbox-coding-agent: Sandbox cannot reach host loopback proxy (https_proxy)\n",
+        )
 
 
 class InstructionsTests(SandboxTestCase):

@@ -28,6 +28,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -140,6 +141,15 @@ QEMU_VCPU_COMM_PATTERN = re.compile(r"CPU (\d+)/KVM")
 GUEST_DNS_FORWARD_ADDR = "192.0.2.53"
 # Public resolver advertised only when the host exposes no usable nameserver.
 GUEST_DNS_FALLBACK = "1.1.1.1"
+# Guest address passt redirects to the host's loopback, in RFC 5737 TEST-NET-1.
+GUEST_HOST_LOOPBACK_ADDR = "192.0.2.10"
+# Proxy variables forwarded into the guest session and kept through sudo.
+PROXY_URL_VARIABLES = ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY")
+NO_PROXY_VARIABLES = ("no_proxy", "NO_PROXY")
+CA_BUNDLE_VARIABLE = "SSL_CERT_FILE"
+# QEMU firmware configuration file carrying the host's CA bundle into the guest.
+CA_BUNDLE_FW_CFG_NAME = "opt/agent-microvm/ca-bundle"
+GUEST_CA_BUNDLE_PATH = Path("/etc/ssl/host-ca-bundle.crt")
 VIRTIOFS_NAMESPACE_ID = 0
 # virtiofsd ships outside PATH: /usr/lib on Arch, /usr/libexec and /usr/lib/qemu on Debian.
 VIRTIOFSD_SEARCH_DIRS = ("/usr/lib", "/usr/libexec", "/usr/lib/qemu")
@@ -155,7 +165,7 @@ PR_SET_PDEATHSIG = 1
 RUNTIME_PREFIX = f"{SCRIPT_NAME}-"
 PREPARE_LOCK_FILENAME = "prepare.lock"
 SESSION_LOCK_FILENAME = "session.lock"
-PREPARE_RECIPE_VERSION = 12
+PREPARE_RECIPE_VERSION = 14
 ROOTFS_STATE_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
 BOOT_TRACE_ENV_VAR = "AGENT_MICROVM_BOOT_TRACE"
 HOST_TRACE_VIRTIOFSD_LAUNCHED = "host:virtiofsd-launched"
@@ -211,6 +221,8 @@ class MicrovmConfig:
     usr_squashfs_path: Path
     passt_path: Path
     dns_forward_target: str | None
+    # Host CA bundle handed to the guest, None when the host sets none.
+    ca_bundle_path: Path | None
     memory_mib: int
     cpu_topology: CpuTopology
     shares: tuple[VirtiofsShare, ...]
@@ -522,11 +534,14 @@ def install_guest_bash_prompt(tree: Path) -> None:
 
 
 def write_guest_sudoers(tree: Path) -> None:
-    """Write the passwordless sudo drop-in for the unprivileged user."""
+    """Write the passwordless sudo drop-in for the unprivileged user, keeping the forwarded proxy and CA bundle variables."""
     sudoers_path = tree / "etc/sudoers.d" / GUEST_USER_NAME
     sudoers_path.parent.mkdir(parents=True, exist_ok=True)
+    kept = " ".join((*PROXY_URL_VARIABLES, *NO_PROXY_VARIABLES, CA_BUNDLE_VARIABLE))
     sudoers_path.write_text(
-        f"{GUEST_USER_NAME} ALL=(ALL) NOPASSWD: ALL\n", encoding="utf-8"
+        f"{GUEST_USER_NAME} ALL=(ALL) NOPASSWD: ALL\n"
+        f'Defaults:{GUEST_USER_NAME} env_keep += "{kept}"\n',
+        encoding="utf-8",
     )
     sudoers_path.chmod(0o440)
 
@@ -601,6 +616,13 @@ boot_trace workspace-ready
 
 # Rootless apk --usermode cannot set setuid; restore it for sudo as real root.
 chmod u+s /usr/bin/sudo
+
+# Copy the CA bundle the host hands over, if any, where the user can read it, and trust it in login shells.
+modprobe qemu_fw_cfg || true
+ca_bundle=/sys/firmware/qemu_fw_cfg/by_name/{CA_BUNDLE_FW_CFG_NAME}/raw
+if [ -r $ca_bundle ] && cat $ca_bundle > {GUEST_CA_BUNDLE_PATH}; then
+    echo 'export {CA_BUNDLE_VARIABLE}={GUEST_CA_BUNDLE_PATH}' > /etc/profile.d/host-ca-bundle.sh
+fi
 
 modprobe virtio_net || true
 ifconfig eth0 up
@@ -857,6 +879,10 @@ def build_qemu_command(config: MicrovmConfig) -> list[str]:
     )
     for share in config.shares:
         command.extend(qemu_virtiofs_args(share))
+    if config.ca_bundle_path is not None:
+        command.extend(
+            ("-fw_cfg", f"name={CA_BUNDLE_FW_CFG_NAME},file={config.ca_bundle_path}")
+        )
     return command
 
 
@@ -869,9 +895,12 @@ def qemu_kernel_cmdline(public_key: str) -> str:
 def qemu_passt_args(
     passt_path: Path, ssh_host_port: int, dns_forward_target: str | None
 ) -> list[str]:
-    """Build QEMU arguments for WAN access, the SSH forward, and guest DNS via passt."""
+    """Build QEMU arguments for the guest's passt networking."""
     forward = f"127.0.0.1/{ssh_host_port}:{GUEST_SSH_TCP_PORT}"
-    netdev = f"passt,id=net0,path={passt_path},quiet=on,tcp-ports={forward}"
+    netdev = (
+        f"passt,id=net0,path={passt_path},quiet=on,tcp-ports={forward}"
+        f",map-host-loopback={GUEST_HOST_LOOPBACK_ADDR}"
+    )
     if dns_forward_target is None:
         netdev += f",dns={GUEST_DNS_FALLBACK}"
     else:
@@ -914,10 +943,41 @@ def generate_ssh_keypair(runtime_path: Path) -> tuple[Path, str]:
     return private_key_path, public_key
 
 
+def names_host_loopback(host: str) -> bool:
+    """Return whether a host name or address designates the host's loopback."""
+    if host == "localhost":
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return address.is_loopback or address.is_unspecified
+
+
+def guest_proxy_url(url: str) -> str:
+    """Return the URL reaching from the guest the proxy url names on the host."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.hostname is None or not names_host_loopback(parts.hostname):
+        return url
+    credentials, at, _address = parts.netloc.rpartition("@")
+    port = "" if parts.port is None else f":{parts.port}"
+    netloc = f"{credentials}{at}{GUEST_HOST_LOOPBACK_ADDR}{port}"
+    return parts._replace(netloc=netloc).geturl()
+
+
 def forwarded_environment() -> tuple[tuple[str, str], ...]:
-    """Collect locale environment variables to forward into the guest session."""
-    locale_vars = ("LANG", "LC_ALL", "LC_CTYPE")
-    return tuple((name, os.environ[name]) for name in locale_vars if name in os.environ)
+    """Collect the locale and proxy variables to forward into the guest session."""
+    names = ("LANG", "LC_ALL", "LC_CTYPE", *PROXY_URL_VARIABLES, *NO_PROXY_VARIABLES)
+    return tuple(
+        (
+            name,
+            guest_proxy_url(os.environ[name])
+            if name in PROXY_URL_VARIABLES
+            else os.environ[name],
+        )
+        for name in names
+        if name in os.environ
+    )
 
 
 def build_remote_command(
@@ -1056,12 +1116,14 @@ def build_run_microvm_config(  # noqa: PLR0913, PLR0917
         LOGGER.warning(
             "No host nameserver found; guest DNS falls back to %s", GUEST_DNS_FALLBACK
         )
+    ca_bundle = os.environ.get(CA_BUNDLE_VARIABLE)
     return MicrovmConfig(
         kernel_path=artifacts.kernel_path,
         initramfs_path=artifacts.initramfs_path,
         usr_squashfs_path=artifacts.usr_squashfs_path,
         passt_path=passt_path,
         dns_forward_target=dns_forward_target,
+        ca_bundle_path=None if ca_bundle is None else Path(ca_bundle),
         memory_mib=default_memory_mib(),
         cpu_topology=default_cpu_topology(),
         shares=(workspace_share, exchange_share),

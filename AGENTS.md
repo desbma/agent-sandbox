@@ -4,7 +4,7 @@ Tooling to run coding agents (Claude Code, Codex, Amp, hax, pi) inside tight, di
 
 - **`sandbox-coding-agent/`**: the default host boundary, a Bubblewrap launcher giving the agent a locked-down filesystem and its own network, cut off from host loopback. pasta must never spawn bwrap itself: it would close the memfds bwrap reads generated files from, and leave SIGUSR1 blocked in the sandbox.
 - **`agent-microvm/`**: an escalation path for tasks the sandbox denies (real root, mounting images, low-level networking, privileged services), booting a throwaway, root-capable microVM nested inside the sandbox, so everything stays doubly contained. It is packaged as a skill; see the [agent-microvm component](#agent-microvm-component) section.
-- **`agent-proxy/`**: an optional host-side mitmproxy service giving `gh` access to the GitHub API without the sandbox ever holding the token, and carrying all of the sandbox's HTTPS traffic. mitmproxy exposes no hook reaching upstream sockets, so the proxy patches how mitmproxy opens them; only its integration test catches a mitmproxy release that bypasses the patch.
+- **`agent-proxy/`**: an optional host-side mitmproxy service giving `gh` access to the GitHub API without the sandbox ever holding the token, and carrying all of the sandbox's HTTPS traffic. mitmproxy exposes no hook reaching upstream sockets, so the proxy patches how mitmproxy opens them; only its integration test catches a mitmproxy release that bypasses the patch. The same patch chains them to the host's proxy, as mitmproxy's upstream mode would leave tunnel targets for that proxy to resolve, past the loopback refusal.
 - **`agent-worker/`**: a launcher starting a coding-agent harness non-interactively, for multi-agent workflows. The harness behavior it relies on was checked against Claude Code 2.1.314, pi 1.4.0 and hax 0.6.1, and can drift with later releases.
 
 ## Code Style
@@ -52,16 +52,21 @@ python3 -m unittest discover -s tests
 Opt-in suites, from `agent-proxy/`:
 
 ```sh
-# integration: needs mitmdump, openssl, iproute2, the netem qdisc and unprivileged user namespaces; takes about 3.5 minutes
+# integration: needs mitmdump, openssl, iproute2, the netem qdisc and unprivileged user namespaces; takes about 5 minutes
 AGENT_PROXY_INTEGRATION=1 python3 -m unittest discover -s tests
+```
+
+From the repository root, the `sandbox-coding-agent` integration and unit suites, end-to-end tests through `agent-proxy` included:
+
+```sh
+# in a microVM's Debian root, as they need /dev/net/tun, which the agent sandbox withholds; also needs outbound network
+agent-microvm/agent-microvm bash sandbox-coding-agent/tests/microvm-integration.sh
 ```
 
 From `sandbox-coding-agent/`:
 
 ```sh
-# integration and unit suites, in a microVM's Debian root: they need /dev/net/tun, which the agent sandbox withholds
-../agent-microvm/agent-microvm bash tests/microvm-integration.sh
-# performance: also needs hyperfine 2 or later and jj, so it does not run inside the agent sandbox either
+# performance: needs hyperfine 2 or later and jj, so it does not run inside the agent sandbox either
 SANDBOX_CODING_AGENT_PERFORMANCE=1 python3 -m unittest discover -s tests -p test_performance.py
 ```
 

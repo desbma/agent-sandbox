@@ -60,6 +60,8 @@ def load_launcher(
         "CARGO_HOME": str(FIXTURE_ROOT / "cargo"),
         "RUSTUP_HOME": str(FIXTURE_ROOT / "rustup"),
         "EDITOR": "true",
+        "SSL_CERT_FILE": None,
+        **dict.fromkeys(name for name in os.environ if name.lower().endswith("_proxy")),
     }
     env.update(env_overrides or {})
     try:
@@ -1429,14 +1431,24 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(launcher.PROXY_MOUNTS, [])
         self.assertEqual(launcher.PROXY_ENV, {})
 
-    def test_mount_and_env_with_ca_bundle(self) -> None:
-        """Expose the CA bundle and route gh through the proxy when it runs."""
+    def make_proxy_ca_bundle(self) -> Path:
+        """Create the CA bundle agent-proxy publishes while it runs, removed when the test ends."""
         bundle = Path(launcher.PROXY_CA_BUNDLE)
         bundle.parent.mkdir(parents=True, exist_ok=True)
         bundle.write_text("FAKE CA")
         self.addCleanup(bundle.unlink)
+        return bundle
 
-        module = load_launcher()
+    def test_mount_and_env_with_ca_bundle(self) -> None:
+        """Expose the CA bundle and route gh through the proxy when it runs, leaving the host's HTTPS proxy to it."""
+        bundle = self.make_proxy_ca_bundle()
+
+        module = load_launcher(
+            {
+                "https_proxy": "http://127.0.0.1:8080",
+                "SSL_CERT_FILE": "/etc/host-ca.crt",
+            }
+        )
 
         self.assertEqual(
             module.PROXY_MOUNTS,
@@ -1454,6 +1466,99 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(
             module.PASTA_ARGS[module.PASTA_ARGS.index("-T") + 1], "53,8085"
         )
+
+    def test_host_http_proxy_kept_with_ca_bundle(self) -> None:
+        """Send plain HTTP traffic through the host's HTTP proxy while agent-proxy carries HTTPS."""
+        bundle = self.make_proxy_ca_bundle()
+
+        module = load_launcher(
+            {
+                "https_proxy": "http://192.0.2.2:8080",
+                "http_proxy": "http://192.0.2.3:8080",
+                "no_proxy": "internal.test",
+            }
+        )
+
+        self.assertEqual(
+            module.PROXY_ENV,
+            {
+                "GH_TOKEN": "agent-proxy-placeholder",
+                "HTTPS_PROXY": "http://127.0.0.1:8085",
+                "NO_PROXY": "127.0.0.1,localhost",
+                "SSL_CERT_FILE": str(bundle),
+                "http_proxy": "http://192.0.2.3:8080",
+                "no_proxy": "internal.test,127.0.0.1,localhost",
+            },
+        )
+
+    def test_host_ca_bundle_trusted_without_proxy_ca_bundle(self) -> None:
+        """Expose the CA bundle the host's SSL_CERT_FILE names when agent-proxy does not run."""
+        module = load_launcher({"SSL_CERT_FILE": "/etc/host-ca.crt"})
+
+        self.assertEqual(
+            module.PROXY_MOUNTS,
+            [module.Mount(Path("/etc/host-ca.crt"), module.MountKind.BIND_RO)],
+        )
+        self.assertEqual(module.PROXY_ENV, {"SSL_CERT_FILE": "/etc/host-ca.crt"})
+
+    def test_host_proxies_forwarded_without_ca_bundle(self) -> None:
+        """Send sandbox traffic through the host's HTTP and HTTPS proxies when agent-proxy does not run, keeping loopback off them."""
+        module = load_launcher(
+            {
+                "https_proxy": "http://192.0.2.2:8080",
+                "HTTP_PROXY": "http://192.0.2.3:8080",
+                "no_proxy": "internal.test",
+                "ftp_proxy": "http://192.0.2.4:8080",
+            }
+        )
+
+        self.assertEqual(
+            module.PROXY_ENV,
+            {
+                "https_proxy": "http://192.0.2.2:8080",
+                "http_proxy": "http://192.0.2.3:8080",
+                "no_proxy": "internal.test,127.0.0.1,localhost",
+            },
+        )
+
+    def test_host_no_proxy_defaults_to_loopback(self) -> None:
+        """Keep loopback off the host's proxy when the host exempts no host."""
+        self.assertEqual(
+            launcher.host_proxy_env({"https": "http://192.0.2.2:8080"}),
+            {"https_proxy": "http://192.0.2.2:8080", "no_proxy": "127.0.0.1,localhost"},
+        )
+
+    def test_host_proxies_bypassed_for_every_host(self) -> None:
+        """Set no proxy variable when the host exempts every host, without resolving its proxies."""
+        self.assertEqual(
+            launcher.host_proxy_env({"https": "http://proxy.invalid:8080", "no": "*"}),
+            {},
+        )
+
+    def test_no_host_proxy(self) -> None:
+        """Set no proxy variable when the host has no HTTP or HTTPS proxy."""
+        self.assertEqual(launcher.host_proxy_env({"no": "internal.test"}), {})
+
+    def test_host_proxy_on_loopback_refused(self) -> None:
+        """Exit when a host proxy is on host loopback, which the sandbox does not reach."""
+        for url in (
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+            "http://0.0.0.0:8080",
+        ):
+            stderr = io.StringIO()
+            with (
+                self.subTest(url=url),
+                self.assertRaises(SystemExit) as ctx,
+                contextlib.redirect_stderr(stderr),
+            ):
+                launcher.host_proxy_env({"http": "http://192.0.2.2:8080", "https": url})
+            self.assertEqual(ctx.exception.code, 1)
+            self.assertEqual(
+                stderr.getvalue(),
+                "sandbox-coding-agent: Sandbox cannot reach host loopback proxy (https_proxy)\n",
+            )
 
 
 class NetworkTests(unittest.TestCase):

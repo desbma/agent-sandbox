@@ -71,6 +71,8 @@ jobs:
         working-directory: agent-proxy
         env:
           AGENT_PROXY_INTEGRATION: "1"
+      # the address of the tests' host proxy stand-in
+      - run: sudo ip addr add 192.0.2.2/32 dev lo
       - run: python3 -m unittest discover -s tests -v
         working-directory: sandbox-coding-agent
         env:

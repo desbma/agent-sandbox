@@ -5,11 +5,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import contextlib
 import functools
 import ipaddress
 import os
 import re
 import socket
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import TYPE_CHECKING, Concatenate
 
@@ -31,10 +35,17 @@ CA_CERT = DATA_DIR / "mitmproxy-ca-cert.pem"
 KEEPALIVE_IDLE_SECONDS = 30
 KEEPALIVE_INTERVAL_SECONDS = 10
 UNACKNOWLEDGED_TIMEOUT_SECONDS = 60
+# delay for the parent proxy to answer a tunnel request
+CONNECT_TIMEOUT_SECONDS = 120
 # inactivity after which the proxy closes a client connection
 IDLE_TIMEOUT_SECONDS = 24 * 60 * 60
+# status line of a parent proxy answer establishing a tunnel
+TUNNEL_ESTABLISHED = re.compile(rb"HTTP/1\.[01] 2\d\d(?: .*)?")
 
 type Streams = tuple[asyncio.StreamReader, asyncio.StreamWriter]
+type TcpOpener[**P] = collections.abc.Callable[
+    Concatenate[str, int, P], collections.abc.Awaitable[Streams]
+]
 
 
 @functools.cache
@@ -51,34 +62,33 @@ def reaches_loopback(address: str) -> bool:
     return ip.is_loopback or ip.is_unspecified
 
 
-def with_loopback_refusal[**P](
-    open_connection: collections.abc.Callable[
-        Concatenate[str, int, P], collections.abc.Awaitable[Streams]
-    ],
-) -> collections.abc.Callable[
-    Concatenate[str, int, P], collections.abc.Awaitable[Streams]
-]:
+async def outward_addresses(host: str, port: int) -> list[str]:
+    """Resolve host, refusing it if any of its addresses reaches this host's loopback."""
+    infos = await asyncio.get_running_loop().getaddrinfo(
+        host, port, type=socket.SOCK_STREAM
+    )
+    addresses: list[str] = []
+    for *_, (address, _port, *ipv6_fields) in infos:
+        assert isinstance(address, str)
+        # keep the scope id of a link-local IPv6 address, as its zone suffix
+        zone = f"%{ipv6_fields[-1]}" if ipv6_fields and ipv6_fields[-1] else ""
+        addresses.append(f"{address}{zone}")
+    if any(map(reaches_loopback, addresses)):
+        raise PermissionError(
+            f"Refused connection to {host}, which resolves to this host's loopback"
+        )
+    return addresses
+
+
+def with_loopback_refusal[**P](open_connection: TcpOpener[P]) -> TcpOpener[P]:
     """Wrap a TCP connection opener to refuse hosts resolving to an address that reaches this host's loopback."""
 
     async def open_outward_connection(
         host: str, port: int, /, *args: P.args, **kwargs: P.kwargs
     ) -> Streams:
         """Resolve host once, and unless an address reaches loopback, connect to the first address accepting."""
-        infos = await asyncio.get_running_loop().getaddrinfo(
-            host, port, type=socket.SOCK_STREAM
-        )
-        addresses: list[str] = []
-        for *_, (address, _port, *ipv6_fields) in infos:
-            assert isinstance(address, str)
-            # keep the scope id of a link-local IPv6 address, as its zone suffix
-            zone = f"%{ipv6_fields[-1]}" if ipv6_fields and ipv6_fields[-1] else ""
-            addresses.append(f"{address}{zone}")
-        if any(map(reaches_loopback, addresses)):
-            raise PermissionError(
-                f"Refused connection to {host}, which resolves to this host's loopback"
-            )
         errors: list[OSError] = []
-        for address in addresses:
+        for address in await outward_addresses(host, port):
             try:
                 return await open_connection(address, port, *args, **kwargs)
             except OSError as error:
@@ -86,6 +96,68 @@ def with_loopback_refusal[**P](
         raise OSError("; ".join(map(str, errors)))
 
     return open_outward_connection
+
+
+def with_parent_proxy[**P](
+    open_connection: TcpOpener[P], proxies: dict[str, str]
+) -> TcpOpener[P]:
+    """Wrap a TCP connection opener to tunnel through the HTTPS proxy of proxies, with the credentials its URL carries, except to the hosts their no_proxy entry exempts."""
+    parent = urllib.parse.urlsplit(proxies["https"])
+    parent_host, parent_port = parent.hostname, parent.port
+    if parent.scheme != "http":
+        raise ValueError(f"Unsupported parent proxy scheme: {parent.scheme}")
+    if parent_host is None or parent_port is None:
+        raise ValueError("Parent proxy URL lacks a host or a port")
+    # request header line authenticating to the parent proxy, empty when its URL carries no credentials
+    authorization = ""
+    if parent.username is not None:
+        credentials = f"{urllib.parse.unquote(parent.username)}:{urllib.parse.unquote(parent.password or '')}"
+        authorization = f"Proxy-Authorization: Basic {base64.b64encode(credentials.encode()).decode()}\r\n"
+
+    async def open_tunnel(
+        host: str, port: int, /, *args: P.args, **kwargs: P.kwargs
+    ) -> Streams:
+        """Unless host resolves to this host's loopback, ask the parent proxy for a tunnel to host:port by name."""
+        if urllib.request.proxy_bypass(host, proxies):
+            return await open_connection(host, port, *args, **kwargs)
+        # a name this host does not resolve cannot reach its loopback: the parent proxy resolves it
+        with contextlib.suppress(socket.gaierror):
+            await outward_addresses(host, port)
+        reader, writer = await open_connection(
+            parent_host, parent_port, *args, **kwargs
+        )
+        authority = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+        writer.write(
+            f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{authorization}\r\n".encode()
+        )
+        try:
+            await read_tunnel_answer(reader, authority)
+        except BaseException:
+            writer.close()
+            raise
+        return reader, writer
+
+    return open_tunnel
+
+
+async def read_tunnel_answer(reader: asyncio.StreamReader, authority: str) -> None:
+    """Read the parent proxy's answer to a request for a tunnel to authority, raising unless it establishes the tunnel in time."""
+    try:
+        async with asyncio.timeout(CONNECT_TIMEOUT_SECONDS):
+            head = await reader.readuntil(b"\r\n\r\n")
+    except asyncio.IncompleteReadError as error:
+        raise ConnectionResetError(
+            f"Parent proxy closed the connection before answering CONNECT {authority}"
+        ) from error
+    except TimeoutError as error:
+        raise TimeoutError(
+            f"Parent proxy left CONNECT {authority} unanswered for {CONNECT_TIMEOUT_SECONDS} seconds"
+        ) from error
+    status = head.partition(b"\r\n")[0]
+    if TUNNEL_ESTABLISHED.fullmatch(status) is None:
+        raise ConnectionRefusedError(
+            f"Parent proxy refused CONNECT {authority}: {status.decode(errors='replace')}"
+        )
 
 
 def with_dead_peer_detection[**P](
@@ -112,18 +184,27 @@ def with_dead_peer_detection[**P](
     return open_bounded_connection
 
 
+def trusted_ca_bundle() -> Path:
+    """Return the CA bundle the service trusts, the one its SSL_CERT_FILE names, else the system's."""
+    return Path(os.environ.get("SSL_CERT_FILE", SYSTEM_CA_BUNDLE))
+
+
 def load(_loader: addonmanager.Loader) -> None:
-    """Make the upstream connections mitmproxy opens avoid this host's loopback and detect a silently dead peer (mitmproxy hook)."""
-    # ty types a module's function attribute as that very function, which no wrapper can match
-    asyncio.open_connection = with_dead_peer_detection(  # ty: ignore[invalid-assignment]
+    """Wrap how mitmproxy opens its upstream connections (mitmproxy hook)."""
+    open_connection = with_dead_peer_detection(
         with_loopback_refusal(asyncio.streams.open_connection)
     )
+    proxies = urllib.request.getproxies_environment()
+    if "https" in proxies:
+        open_connection = with_parent_proxy(open_connection, proxies)
+    # ty types a module's function attribute as that very function, which no wrapper can match
+    asyncio.open_connection = open_connection  # ty: ignore[invalid-assignment]
 
 
 def running() -> None:
     """Publish the combined CA bundle once mitmproxy's CA exists (mitmproxy hook)."""
     bundle = Path(os.environ["RUNTIME_DIRECTORY"]) / "ca-bundle.crt"
-    bundle.write_bytes(SYSTEM_CA_BUNDLE.read_bytes() + b"\n" + CA_CERT.read_bytes())
+    bundle.write_bytes(trusted_ca_bundle().read_bytes() + b"\n" + CA_CERT.read_bytes())
 
 
 def requestheaders(flow: http.HTTPFlow) -> None:
@@ -155,6 +236,8 @@ def main() -> None:
             f"confdir={DATA_DIR}",
             "--set",
             f"tcp_timeout={IDLE_TIMEOUT_SECONDS}",
+            "--set",
+            f"ssl_verify_upstream_trusted_ca={trusted_ca_bundle()}",
             "--allow-hosts",
             ALLOW_HOSTS,
             "-s",

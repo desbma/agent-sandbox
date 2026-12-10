@@ -10,6 +10,8 @@ import os
 import socket
 import stat
 import sys
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import ClassVar
 
@@ -43,6 +45,7 @@ class OpKind(enum.Enum):
     UNIX_CONNECT = enum.auto()
     SERVE = enum.auto()
     LISTEN = enum.auto()
+    PROXY_TUNNEL = enum.auto()
 
 
 def errno_name(exc: OSError) -> str:
@@ -119,6 +122,25 @@ def listen(address: str) -> None:
     LISTENERS.append(socket.create_server(split_address(address)))
 
 
+def proxy_tunnel(target: str) -> str:
+    """Ask the HTTPS proxy of the environment for a tunnel to the host:port target, and return what the tunnel carries until it closes, else the proxy's status line or the errno name."""
+    proxy = urllib.parse.urlsplit(urllib.request.getproxies_environment()["https"])
+    try:
+        with socket.create_connection(
+            (proxy.hostname, proxy.port), timeout=NETWORK_TIMEOUT_SECONDS
+        ) as sock:
+            sock.sendall(
+                f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode()
+            )
+            with sock.makefile("rb") as response:
+                received = response.read()
+    except OSError as exc:
+        return errno_name(exc)
+    head, _, carried = received.partition(b"\r\n\r\n")
+    status = head.partition(b"\r\n")[0].decode()
+    return carried.decode() if status.split()[1:2] == ["200"] else status
+
+
 @dataclasses.dataclass(frozen=True, slots=True)
 class Op:
     """A labelled observation to run inside the sandbox."""
@@ -151,6 +173,7 @@ class Op:
         OpKind.UNIX_CONNECT: attempt(unix_connect),
         OpKind.SERVE: attempt(serve),
         OpKind.LISTEN: attempt(listen),
+        OpKind.PROXY_TUNNEL: proxy_tunnel,
     }
 
     def run(self) -> bool | str | list[str] | None:

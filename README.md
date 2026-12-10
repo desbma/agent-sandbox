@@ -42,6 +42,7 @@ The sandbox and microVM scripts were preceded by experiments with different cont
   - overlayfs, with writes kept in the sandbox: development caches (`cargo`, `uv`...) and build directories (Rust `target/`, Python `.venv`)
   - shadowed by an empty tmpfs, with only an allowlist mounted back: `$HOME`, `/run`, `/tmp`..., and in scratch mode (launch directory under `/tmp`) each agent's session history
 - Gives the agent its own network through [pasta](https://passt.top/): outgoing connections are allowed except to the host's loopback, where only DNS and the optional [`agent-proxy`](#agent-proxy) are reachable, and the ports the agent listens on in 18000-18099 are reachable from the host's loopback
+- Sends the agent's traffic through the host's proxy (`http_proxy`, `https_proxy` and `no_proxy`), HTTPS chained by `agent-proxy` when it runs, and trusts the CA bundle the host's `SSL_CERT_FILE` names when `agent-proxy` does not run
 - Exposes `/dev/kvm` and the host CPU topology
 - Caps the sandbox's RAM and swap usage, in a transient systemd scope
 - Injects a prompt describing the sandbox, appended to the global instructions
@@ -80,7 +81,8 @@ Replace `/usr/bin/claude` by the location of the main Claude Code binary. Use `~
 - Authenticates [`gh`](https://github.com/cli/cli) to the GitHub API without the sandbox ever seeing the token, and passes other traffic unchanged
 - Keeps the token encrypted at rest, as a systemd credential
 - Detects silently dead upstream connections (ie. across a laptop suspend): clients get an error instead of hanging
-- Can not be used to get around the sandbox's network isolation: connections to the host's loopback are refused, whatever the address spelling (`localhost`, `0.0.0.0`, `[::ffff:127.0.0.1]`, etc.)
+- Chains to the host's `http://` proxy, named by `https_proxy` in its environment with its credentials, if any, except for the hosts `no_proxy` lists
+- Can not be used to get around the sandbox's network isolation: connections to the host's loopback are refused, whatever the address spelling (`localhost`, `0.0.0.0`, `[::ffff:127.0.0.1]`, etc.). Through the host's proxy, this holds only if that proxy runs on another machine, as it resolves the names it tunnels to itself
 
 ### Requirements
 
@@ -107,6 +109,13 @@ systemctl --user daemon-reload
 systemctl --user enable --now agent-proxy.service
 ```
 
+To chain to the host's proxy, set its variables in the service environment, and `SSL_CERT_FILE` if it intercepts TLS with a CA missing from the system store, with `systemctl --user edit agent-proxy.service`:
+
+```ini
+[Service]
+Environment=https_proxy=http://proxy.example:8080 no_proxy=internal.example
+```
+
 ## `agent-microvm`
 
 ### Features
@@ -115,6 +124,7 @@ systemctl --user enable --now agent-proxy.service
 - Unprivileged guest user with passwordless `sudo`: real root in the VM, fully isolated from the host
 - Current directory shared read-write at `/home/user/workspace`
 - Persistent exchange directory shared at `/run/agent-microvm-exchange` in the guest, for artifacts that don't belong in the source tree
+- Carries the host's proxy variables and CA bundle (`SSL_CERT_FILE`) into the guest, `sudo` included, so packages install behind a proxy, [`agent-proxy`](#agent-proxy) included
 - The distribution is transparently rebuilt if needed, to always have up to date packages
 - Supported host distributions: Arch Linux, Debian
 - Uses common tools: [`qemu`](https://www.qemu.org/) for virtualization and [`passt`](https://passt.top/) for networking

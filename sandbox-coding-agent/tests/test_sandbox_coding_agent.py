@@ -506,15 +506,21 @@ class AuthProfilesTests(TempDirTestCase):
         )
         return dataclasses.replace(spec, profile_files=(mount,))
 
-    def with_profile_mounts(self, spec: launcher.AgentSpec) -> launcher.AgentSpec:
-        """Return spec with the pro profile's credentials then config mounted after its own mounts."""
-        mount = launcher.Mount(
-            self.profile_config, launcher.MountKind.BIND_RW, self.sandbox_config
-        )
-        with_credentials = self.with_credentials(spec, self.profile)
+    def with_account_mounts(
+        self, spec: launcher.AgentSpec, credentials: Path, config: Path
+    ) -> launcher.AgentSpec:
+        """Return spec with credentials then config mounted after its own mounts."""
+        mount = launcher.Mount(config, launcher.MountKind.BIND_RW, self.sandbox_config)
+        with_credentials = self.with_credentials(spec, credentials)
         return dataclasses.replace(
             with_credentials, mounts=(*with_credentials.mounts, mount)
         )
+
+    def assert_seeded(self, *files: Path) -> None:
+        """Assert each of files holds an empty profile file only its owner can access."""
+        for file in files:
+            self.assertEqual(file.read_text(), "{}")
+            self.assertEqual(file.stat().st_mode & 0o777, 0o600)
 
     def test_credentials_of_known_agents(self) -> None:
         """Point every agent supporting auth profiles at its credentials file."""
@@ -553,38 +559,6 @@ class AuthProfilesTests(TempDirTestCase):
             },
         )
 
-    def test_no_mount_without_selected_profile(self) -> None:
-        """Leave the agent's own credentials in place when no profile is selected."""
-        self.credentials.write_text('{"token": "default"}')
-
-        self.assertEqual(self.resolve({"claude": self.spec}), {"claude": self.spec})
-        self.assertFalse(self.profile.exists())
-
-    def test_seeds_new_profile_beside_default_credentials(self) -> None:
-        """Create empty credentials for a new profile, never copying the default ones."""
-        self.credentials.write_text('{"token": "default"}')
-
-        specs = self.resolve({"claude": self.spec}, claude="pro")
-
-        self.assertEqual(
-            specs, {"claude": self.with_credentials(self.spec, self.profile)}
-        )
-        self.assertEqual(self.profile.read_text(), "{}")
-        self.assertEqual(self.profile.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(self.credentials.read_text(), '{"token": "default"}')
-
-    def test_keeps_existing_profile_credentials(self) -> None:
-        """Select the credentials of an already used profile without modifying them."""
-        self.credentials.write_text('{"token": "default"}')
-        self.profile.write_text('{"token": "pro"}')
-
-        specs = self.resolve({"claude": self.spec}, claude="pro")
-
-        self.assertEqual(
-            specs, {"claude": self.with_credentials(self.spec, self.profile)}
-        )
-        self.assertEqual(self.profile.read_text(), '{"token": "pro"}')
-
     def test_tolerates_a_concurrent_first_launch(self) -> None:
         """Keep the credentials a launcher racing on the same new profile seeded first."""
         self.credentials.write_text('{"token": "default"}')
@@ -602,24 +576,17 @@ class AuthProfilesTests(TempDirTestCase):
     def test_publishes_complete_profile_file(self) -> None:
         """Publish a seeded file only once its content is written."""
         hardlink_to = Path.hardlink_to
+        published: list[str] = []
 
         def link_and_read(path: Path, target: str) -> None:
             """Link path to target, then read it as a racing launcher would."""
             hardlink_to(path, target)
-            self.assertEqual(path.read_text(), "{}")
+            published.append(path.read_text())
 
         with unittest.mock.patch.object(Path, "hardlink_to", link_and_read):
             launcher.seed_profile_file(self.config)
 
-    def test_seeds_new_profile_without_default_credentials(self) -> None:
-        """Create empty credentials for a new profile of an agent that is not logged in."""
-        specs = self.resolve({"claude": self.spec}, claude="pro")
-
-        self.assertEqual(
-            specs, {"claude": self.with_credentials(self.spec, self.profile)}
-        )
-        self.assertEqual(self.profile.read_text(), "{}")
-        self.assertEqual(self.profile.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(published, ["{}"])
 
     def test_profile_files_of_known_agents(self) -> None:
         """Keep the account state of every agent holding one apart per auth profile."""
@@ -640,45 +607,95 @@ class AuthProfilesTests(TempDirTestCase):
             },
         )
 
-    def test_no_profile_file_mount_without_selected_profile(self) -> None:
-        """Leave the agent's own account state in place when no profile is selected."""
+    def test_mounts_default_account_files_without_selected_profile(self) -> None:
+        """Mount the default credentials and account state when no profile is selected."""
+        self.credentials.write_text('{"token": "default"}')
+        self.config.write_text('{"account": "default"}')
         spec = self.with_profile_file(self.spec)
 
-        self.assertEqual(self.resolve({"claude": spec}), {"claude": spec})
+        specs = self.resolve({"claude": spec})
+
+        self.assertEqual(
+            specs,
+            {"claude": self.with_account_mounts(spec, self.credentials, self.config)},
+        )
+        self.assertEqual(self.credentials.read_text(), '{"token": "default"}')
+        self.assertEqual(self.config.read_text(), '{"account": "default"}')
+        self.assertFalse(self.profile.exists())
         self.assertFalse(self.profile_config.exists())
 
-    def test_seeds_new_profile_files_empty(self) -> None:
-        """Create empty account state for a new profile, never copying the default one."""
+    def test_seeds_missing_default_account_files_without_selected_profile(
+        self,
+    ) -> None:
+        """Create the empty default credentials and account state of an agent never launched."""
+        spec = self.with_profile_file(self.spec)
+
+        specs = self.resolve({"claude": spec})
+
+        self.assertEqual(
+            specs,
+            {"claude": self.with_account_mounts(spec, self.credentials, self.config)},
+        )
+        self.assert_seeded(self.credentials, self.config)
+
+    def test_seeds_new_profile_beside_default_files(self) -> None:
+        """Create empty account files for a new profile, never copying the default ones."""
+        self.credentials.write_text('{"token": "default"}')
         self.config.write_text('{"account": "default"}')
         spec = self.with_profile_file(self.spec)
 
         specs = self.resolve({"claude": spec}, claude="pro")
 
-        self.assertEqual(specs, {"claude": self.with_profile_mounts(spec)})
-        self.assertEqual(self.profile_config.read_text(), "{}")
-        self.assertEqual(self.profile_config.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(
+            specs,
+            {
+                "claude": self.with_account_mounts(
+                    spec, self.profile, self.profile_config
+                )
+            },
+        )
+        self.assert_seeded(self.profile, self.profile_config)
+        self.assertEqual(self.credentials.read_text(), '{"token": "default"}')
         self.assertEqual(self.config.read_text(), '{"account": "default"}')
 
     def test_keeps_existing_profile_files(self) -> None:
-        """Select the account state of an already used profile without modifying it."""
+        """Select the account files of an already used profile without modifying them."""
+        self.credentials.write_text('{"token": "default"}')
         self.config.write_text('{"account": "default"}')
+        self.profile.write_text('{"token": "pro"}')
         self.profile_config.write_text('{"account": "pro"}')
         spec = self.with_profile_file(self.spec)
 
         specs = self.resolve({"claude": spec}, claude="pro")
 
-        self.assertEqual(specs, {"claude": self.with_profile_mounts(spec)})
+        self.assertEqual(
+            specs,
+            {
+                "claude": self.with_account_mounts(
+                    spec, self.profile, self.profile_config
+                )
+            },
+        )
+        self.assertEqual(self.profile.read_text(), '{"token": "pro"}')
         self.assertEqual(self.profile_config.read_text(), '{"account": "pro"}')
 
-    def test_seeds_missing_default_profile_files(self) -> None:
-        """Create the empty default account state a profile's file is mounted over."""
+    def test_seeds_new_profile_without_default_files(self) -> None:
+        """Create a new profile's empty account files, and the default account state they mount over."""
         spec = self.with_profile_file(self.spec)
 
         specs = self.resolve({"claude": spec}, claude="pro")
 
-        self.assertEqual(specs, {"claude": self.with_profile_mounts(spec)})
-        self.assertEqual(self.config.read_text(), "{}")
-        self.assertEqual(self.config.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(
+            specs,
+            {
+                "claude": self.with_account_mounts(
+                    spec, self.profile, self.profile_config
+                )
+            },
+        )
+        self.assert_seeded(
+            self.profile, self.profile_config, self.credentials, self.config
+        )
 
     def test_creates_missing_config_dir(self) -> None:
         """Create the config directory of an agent that was never launched."""
@@ -708,7 +725,7 @@ class AuthProfilesTests(TempDirTestCase):
         self.assertEqual(
             specs,
             {
-                "claude": self.spec,
+                "claude": self.with_credentials(self.spec, self.credentials),
                 "pi": dataclasses.replace(pi_spec, mounts=(profile_mount,)),
             },
         )

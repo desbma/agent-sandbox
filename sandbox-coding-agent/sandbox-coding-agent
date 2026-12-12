@@ -344,6 +344,22 @@ def auth_profile_var(agent: str) -> str:
     return f"SANDBOX_AGENT_{agent.upper()}_AUTH"
 
 
+def default_profile_spec(spec: AgentSpec) -> AgentSpec:
+    """Return spec exposing the files of the default auth profile."""
+    if spec.credentials is None:
+        return spec
+    if isinstance(spec.credentials, LinkedCredentials):
+        mounts = (spec.credentials.state_dir,)
+    else:
+        mounts = (spec.credentials, *spec.profile_files)
+        # replacing these files instead of writing them in place would drop the profile mounts
+        # other sandboxes hold over them; mounted, they also outlive the agent's logout: logging
+        # out means emptying them on the host
+        for file in mounts:
+            seed_profile_file(file.src)
+    return dataclasses.replace(spec, mounts=(*spec.mounts, *mounts))
+
+
 def apply_auth_profiles(
     agents: collections.abc.Mapping[str, AgentSpec],
     launched_agent: str,
@@ -355,10 +371,7 @@ def apply_auth_profiles(
         profile_var = auth_profile_var(name)
         profile = os.environ.get(profile_var)
         if profile is None:
-            if isinstance(spec.credentials, LinkedCredentials):
-                applied[name] = dataclasses.replace(
-                    spec, mounts=(*spec.mounts, spec.credentials.state_dir)
-                )
+            applied[name] = default_profile_spec(spec)
             continue
         if spec.credentials is None:
             fatal_error(f"Agent {name!r} does not support auth profiles")
@@ -381,12 +394,14 @@ def apply_auth_profiles(
             with_credentials = linked_profile_spec(
                 name, spec, spec.credentials, credentials
             )
+            defaults = spec.profile_files
         else:
             mount = dataclasses.replace(spec.credentials, src=credentials)
             with_credentials = dataclasses.replace(spec, mounts=(*spec.mounts, mount))
-        for file in spec.profile_files:
-            # the variant mounts over the default file, which bwrap would otherwise create empty,
-            # an invalid file to the agent
+            defaults = (spec.credentials, *spec.profile_files)
+        for file in defaults:
+            # the variant mounts over the default file, which bwrap would otherwise create empty
+            # and read-only, a file the default profile could then never write
             seed_profile_file(file.src)
         profile_mounts = (
             dataclasses.replace(file, src=profile_file(file.src, profile))

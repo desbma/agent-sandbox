@@ -10,12 +10,15 @@ import os
 import socket
 import stat
 import sys
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import ClassVar
 
 NETWORK_TIMEOUT_SECONDS = 10.0
+WAIT_TIMEOUT_SECONDS = 30.0
+POLL_SECONDS = 0.1
 SERVER_GREETING = b"sandbox-probe"
 # sockets the LISTEN op keeps open until the probe exits
 LISTENERS: list[socket.socket] = []
@@ -37,6 +40,7 @@ class OpKind(enum.Enum):
     LISTDIR = enum.auto()
     WRITE = enum.auto()
     RENAME_OVER = enum.auto()
+    WAIT_FOR = enum.auto()
     ENV = enum.auto()
     CWD = enum.auto()
     IDS = enum.auto()
@@ -81,6 +85,15 @@ def rename_over(path: str) -> None:
     except OSError:
         tmp.unlink()
         raise
+
+
+def wait_for(path: str) -> None:
+    """Wait until path exists."""
+    deadline = time.monotonic() + WAIT_TIMEOUT_SECONDS
+    while not Path(path).exists():
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"No {path} after {WAIT_TIMEOUT_SECONDS} s")
+        time.sleep(POLL_SECONDS)
 
 
 def split_address(address: str) -> tuple[str, int]:
@@ -165,6 +178,7 @@ class Op:
         OpKind.LISTDIR: lambda arg: sorted(p.name for p in Path(arg).iterdir()),
         OpKind.WRITE: attempt(lambda arg: Path(arg).write_text("canary")),
         OpKind.RENAME_OVER: attempt(rename_over),
+        OpKind.WAIT_FOR: attempt(wait_for),
         OpKind.ENV: os.environ.get,
         OpKind.CWD: lambda _arg: str(Path.cwd()),
         OpKind.IDS: lambda _arg: [str(os.getuid()), str(os.getgid())],

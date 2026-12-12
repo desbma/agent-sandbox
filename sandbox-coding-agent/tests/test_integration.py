@@ -57,6 +57,8 @@ FORWARDED_PORTS = range(18000, 18100)
 # ports pasta's default automatic forwarding covers, outside the launcher's forwarded ones
 UNFORWARDED_PORTS = range(20000, 30000)
 POLL_SECONDS = 0.1
+# claude's files kept apart per auth profile
+CLAUDE_ACCOUNT_FILES = (".credentials.json", ".claude.json")
 AGENT_PROXY_PATH = Path(__file__).resolve().parents[2] / "agent-proxy/agent-proxy"
 # address the microVM setup puts on host loopback, for the host proxy stand-in
 HOST_PROXY_ADDRESS = "192.0.2.2"
@@ -1261,14 +1263,15 @@ class AgentSpecificTests(SandboxTestCase):
     """Tests of per-agent mounts, generated configs, and symlinks."""
 
     def test_claude_config_round_trips(self) -> None:
-        """Expose the claude config read-write at its sandbox locations."""
+        """Create an empty claude config on first launch, exposed read-write at its sandbox locations."""
+        shutil.rmtree(self.fixture.config_home / "claude")
         claude_json = self.fixture.home / ".claude/.claude.json"
 
         report = self.run_probe(
             [
                 Op("config_dir", OpKind.ENV, "CLAUDE_CONFIG_DIR"),
                 Op("claude_json", OpKind.READ, claude_json),
-                Op("atomic_write", OpKind.RENAME_OVER, claude_json),
+                Op("config_write", OpKind.WRITE, claude_json),
                 Op("write", OpKind.WRITE, self.fixture.home / ".claude/state.txt"),
             ],
             agent="claude",
@@ -1276,8 +1279,7 @@ class AgentSpecificTests(SandboxTestCase):
 
         self.assertEqual(report["config_dir"], str(self.fixture.home / ".claude"))
         self.assertEqual(report["claude_json"], "{}")
-        # claude replaces the config with a staged file
-        self.assertEqual(report["atomic_write"], "ok")
+        self.assertEqual(report["config_write"], "ok")
         self.assertEqual(report["write"], "ok")
         self.assertEqual(
             (self.fixture.config_home / "claude/.claude.json").read_text(), "canary"
@@ -1286,81 +1288,94 @@ class AgentSpecificTests(SandboxTestCase):
             (self.fixture.config_home / "claude/state.txt").read_text(), "canary"
         )
 
-    def test_auth_profile_swaps_credentials(self) -> None:
-        """Expose the selected profile's empty credentials, leaving the default ones alone."""
-        credentials = self.fixture.config_home / "claude/.credentials.json"
-        credentials.write_text('{"token": "default"}')
-        sandbox_credentials = self.fixture.home / ".claude/.credentials.json"
+    def test_auth_profile_swaps_account_files(self) -> None:
+        """Expose the selected profile's empty account files, leaving the default ones alone."""
+        for name in CLAUDE_ACCOUNT_FILES:
+            with self.subTest(name):
+                file = self.fixture.config_home / "claude" / name
+                file.write_text('{"account": "default"}')
+                sandbox_file = self.fixture.home / ".claude" / name
 
-        report = self.run_probe(
-            [
-                Op("credentials", OpKind.READ, sandbox_credentials),
-                Op("login", OpKind.WRITE, sandbox_credentials),
-            ],
-            agent="claude",
-            extra_env={"SANDBOX_AGENT_CLAUDE_AUTH": "pro"},
-        )
+                report = self.run_probe(
+                    [
+                        Op("file", OpKind.READ, sandbox_file),
+                        Op("atomic_write", OpKind.RENAME_OVER, sandbox_file),
+                        Op("write", OpKind.WRITE, sandbox_file),
+                    ],
+                    agent="claude",
+                    extra_env={"SANDBOX_AGENT_CLAUDE_AUTH": "pro"},
+                )
 
-        self.assertEqual(report["credentials"], "{}")
-        self.assertEqual(report["login"], "ok")
-        # the agent's credentials writes reach the profile file only
-        self.assertEqual(
-            (self.fixture.config_home / "claude/.credentials-pro.json").read_text(),
-            "canary",
-        )
-        self.assertEqual(credentials.read_text(), '{"token": "default"}')
+                self.assertEqual(report["file"], "{}")
+                # claude rewrites the file in place when the rename replacing it hits the mount
+                self.assertEqual(report["atomic_write"], "EBUSY")
+                self.assertEqual(report["write"], "ok")
+                # the agent's writes reach the profile file only
+                profile_file = file.with_stem(f"{file.stem}-pro")
+                self.assertEqual(profile_file.read_text(), "canary")
+                self.assertEqual(file.read_text(), '{"account": "default"}')
 
-    def test_auth_profile_swaps_claude_config(self) -> None:
-        """Expose the selected profile's empty claude config, leaving the default one alone."""
-        config = self.fixture.config_home / "claude/.claude.json"
-        config.write_text('{"account": "default"}')
-        sandbox_config = self.fixture.home / ".claude/.claude.json"
+    def test_default_account_files_written_in_place(self) -> None:
+        """Mount the default account files, refusing their replacement but keeping them writable."""
+        for name in CLAUDE_ACCOUNT_FILES:
+            with self.subTest(name):
+                file = self.fixture.config_home / "claude" / name
+                file.write_text('{"account": "default"}')
+                sandbox_file = self.fixture.home / ".claude" / name
 
-        report = self.run_probe(
-            [
-                Op("config", OpKind.READ, sandbox_config),
-                Op("atomic_write", OpKind.RENAME_OVER, sandbox_config),
-                Op("write", OpKind.WRITE, sandbox_config),
-            ],
-            agent="claude",
-            extra_env={"SANDBOX_AGENT_CLAUDE_AUTH": "pro"},
-        )
+                report = self.run_probe(
+                    [
+                        Op("atomic_write", OpKind.RENAME_OVER, sandbox_file),
+                        Op("write", OpKind.WRITE, sandbox_file),
+                    ],
+                    agent="claude",
+                )
 
-        self.assertEqual(report["config"], "{}")
-        # claude rewrites its config in place when the rename replacing it hits the mount
-        self.assertEqual(report["atomic_write"], "EBUSY")
-        self.assertEqual(report["write"], "ok")
-        self.assertEqual(
-            (self.fixture.config_home / "claude/.claude-pro.json").read_text(),
-            "canary",
-        )
-        self.assertEqual(config.read_text(), '{"account": "default"}')
+                self.assertEqual(report["atomic_write"], "EBUSY")
+                self.assertEqual(report["write"], "ok")
+                self.assertEqual(file.read_text(), "canary")
 
-    def test_default_credentials_stay_unmounted(self) -> None:
-        """Expose the default credentials through the config directory only."""
-        credentials = self.fixture.config_home / "claude/.credentials.json"
-        credentials.write_text('{"token": "default"}')
-        sandbox_credentials = self.fixture.home / ".claude/.credentials.json"
+    def test_auth_profile_outlives_default_writes(self) -> None:
+        """Keep a profiled sandbox on its account files when another sandbox tries to replace the default ones."""
+        for name in CLAUDE_ACCOUNT_FILES:
+            with self.subTest(name):
+                file = self.fixture.config_home / "claude" / name
+                file.write_text('{"account": "default"}')
+                file.with_stem(f"{file.stem}-pro").write_text('{"account": "pro"}')
+                sandbox_file = self.fixture.home / ".claude" / name
+                started = self.fixture.project_dir / f"profiled-started{name}"
+                replaced = self.fixture.project_dir / f"default-replaced{name}"
 
-        report = self.run_probe(
-            [Op("atomic_refresh", OpKind.RENAME_OVER, sandbox_credentials)],
-            agent="claude",
-        )
+                with concurrent.futures.ThreadPoolExecutor() as executor:
+                    profiled = executor.submit(
+                        self.run_probe,
+                        [
+                            Op("started", OpKind.WRITE, started),
+                            Op("replaced", OpKind.WAIT_FOR, replaced),
+                            Op("file", OpKind.READ, sandbox_file),
+                        ],
+                        agent="claude",
+                        extra_env={"SANDBOX_AGENT_CLAUDE_AUTH": "pro"},
+                    )
+                    while not (started.exists() or profiled.done()):
+                        time.sleep(POLL_SECONDS)
+                    self.run_probe(
+                        [Op("replace", OpKind.RENAME_OVER, sandbox_file)],
+                        agent="claude",
+                    )
+                    replaced.touch()
 
-        # a host side refresh replaces this file, which a mount over it would answer with EBUSY
-        self.assertEqual(report["atomic_refresh"], "ok")
-        self.assertEqual(credentials.read_text(), "canary")
+                report = profiled.result()
+                self.assertEqual(report["replaced"], "ok")
+                self.assertEqual(self.report_str(report, "file"), '{"account": "pro"}')
 
     def test_auth_profile_creates_missing_agent_config(self) -> None:
-        """Create the config directory and credentials of a profile of an unconfigured agent."""
+        """Create the config directory and credentials of a profile of an unconfigured agent, and usable default ones."""
+        auth = self.fixture.home / ".pi/agent/auth.json"
         report = self.run_probe(
             [
-                Op(
-                    "credentials",
-                    OpKind.READ,
-                    self.fixture.home / ".pi/agent/auth.json",
-                ),
-                Op("login", OpKind.WRITE, self.fixture.home / ".pi/agent/auth.json"),
+                Op("credentials", OpKind.READ, auth),
+                Op("login", OpKind.WRITE, auth),
             ],
             agent="pi",
             extra_env={"SANDBOX_AGENT_PI_AUTH": "perso"},
@@ -1372,6 +1387,14 @@ class AgentSpecificTests(SandboxTestCase):
             (self.fixture.config_home / "pi/agent/auth-perso.json").read_text(),
             "canary",
         )
+        report = self.run_probe(
+            [
+                Op("credentials", OpKind.READ, auth),
+                Op("login", OpKind.WRITE, auth),
+            ],
+            agent="pi",
+        )
+        self.assertEqual(report, {"credentials": "{}", "login": "ok"})
 
     def test_auth_profile_applies_to_extra_agent(self) -> None:
         """Select the profile credentials of an always-provisioned extra agent."""
@@ -1796,26 +1819,6 @@ class AgentSpecificTests(SandboxTestCase):
 
         self.assertTrue((self.fixture.config_home / "claude").is_dir())
         self.assertTrue((self.fixture.cache_home / "agent-microvm").is_dir())
-
-    def test_first_launch_leaves_the_claude_config_to_the_agent(self) -> None:
-        """Let the agent create its config on first launch, inside the provisioned directory."""
-        shutil.rmtree(self.fixture.config_home / "claude")
-
-        config = self.fixture.home / ".claude/.claude.json"
-
-        report = self.run_probe(
-            [
-                Op("config_exists", OpKind.EXISTS, config),
-                Op("write", OpKind.WRITE, config),
-            ],
-            agent="claude",
-        )
-
-        self.assertEqual(report["config_exists"], False)
-        self.assertEqual(report["write"], "ok")
-        self.assertEqual(
-            (self.fixture.config_home / "claude/.claude.json").read_text(), "canary"
-        )
 
 
 class ScratchModeTests(SandboxTestCase):

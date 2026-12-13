@@ -64,6 +64,10 @@ AGENT_PROXY_PATH = Path(__file__).resolve().parents[2] / "agent-proxy/agent-prox
 HOST_PROXY_ADDRESS = "192.0.2.2"
 # tunnel target no route leads to, which only the host proxy stand-in answers for
 UNROUTED_TARGET = "192.0.2.1:443"
+# plain HTTP URL on the same unrouted address
+UNROUTED_URL = "http://192.0.2.1/"
+# sandbox loopback port no server listens on
+CLOSED_PORT = 9
 # proxy answer establishing a tunnel
 ESTABLISHED = b"HTTP/1.1 200 Connection established\r\n\r\n"
 
@@ -213,14 +217,19 @@ def tunnel_greeting(target: str) -> str:
     return f"tunnel to {target}\n"
 
 
+def request_greeting(target: str) -> str:
+    """Return the body the host proxy stand-in answers a plain HTTP request for the target URL with."""
+    return f"request for {target}\n"
+
+
 class HostProxyStandIn(socketserver.ThreadingTCPServer):
-    """Host proxy answering every CONNECT tunnel request itself, and recording the requested targets."""
+    """Host proxy answering every proxy request itself, and recording their targets."""
 
     daemon_threads = True
 
     def __init__(self) -> None:
         """Listen on a free port of the host proxy address."""
-        super().__init__((HOST_PROXY_ADDRESS, 0), TunnelGreeter)
+        super().__init__((HOST_PROXY_ADDRESS, 0), Greeter)
         self.targets: list[str] = []
 
     def url(self) -> str:
@@ -228,18 +237,25 @@ class HostProxyStandIn(socketserver.ThreadingTCPServer):
         return f"http://{HOST_PROXY_ADDRESS}:{self.server_address[1]}"
 
 
-class TunnelGreeter(socketserver.StreamRequestHandler):
-    """Answer of the host proxy stand-in to one CONNECT tunnel request."""
+class Greeter(socketserver.StreamRequestHandler):
+    """Answer of the host proxy stand-in to one proxy request."""
 
     def handle(self) -> None:
-        """Record the target of the tunnel request, establish the tunnel, and greet the client through it."""
+        """Record the target of the request, then establish the tunnel and greet the client through it, or greet the client in the response body."""
         server = self.server
         assert isinstance(server, HostProxyStandIn)
-        target = self.rfile.readline().split()[1].decode()
+        method, target, _version = self.rfile.readline().decode().split()
         while self.rfile.readline() not in (b"\r\n", b""):
             pass
         server.targets.append(target)
-        self.wfile.write(ESTABLISHED + tunnel_greeting(target).encode())
+        if method == "CONNECT":
+            self.wfile.write(ESTABLISHED + tunnel_greeting(target).encode())
+        else:
+            body = request_greeting(target).encode()
+            self.wfile.write(
+                f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+                + body
+            )
 
 
 @contextlib.contextmanager
@@ -869,7 +885,9 @@ class EnvironmentTests(SandboxTestCase):
 
         self.assertEqual(report["GH_TOKEN"], "agent-proxy-placeholder")
         self.assertEqual(report["HTTPS_PROXY"], f"http://127.0.0.1:{PROXY_PORT}")
-        self.assertEqual(report["NO_PROXY"], "127.0.0.1,localhost")
+        self.assertEqual(
+            report["NO_PROXY"], "127.0.0.1,localhost,0.0.0.0,::1,[::1],::,[::]"
+        )
         self.assertEqual(report["SSL_CERT_FILE"], str(bundle))
         self.assertEqual(report["bundle"], "FAKE CA")
         self.assertEqual(report["bundle_write"], "EROFS")
@@ -1006,7 +1024,10 @@ class HostProxyTests(SandboxTestCase):
             )
 
         self.assertEqual(report["tunnel"], tunnel_greeting(UNROUTED_TARGET))
-        self.assertEqual(report["no_proxy"], "internal.test,127.0.0.1,localhost")
+        self.assertEqual(
+            report["no_proxy"],
+            "internal.test,127.0.0.1,localhost,0.0.0.0,::1,[::1],::,[::]",
+        )
         self.assertEqual(proxy.targets, [UNROUTED_TARGET])
 
     def test_agent_proxy_chains_to_host_proxy(self) -> None:
@@ -1029,6 +1050,54 @@ class HostProxyTests(SandboxTestCase):
         self.assertEqual(report["HTTPS_PROXY"], f"http://127.0.0.1:{PROXY_PORT}")
         self.assertIsNone(report["https_proxy"])
         self.assertEqual(proxy.targets, [UNROUTED_TARGET])
+
+    def test_agent_proxy_forwards_plain_http_to_host_proxy(self) -> None:
+        """Send plain HTTP through agent-proxy, which forwards it to the host's proxy as a proxy request naming its full target, the sandbox ignoring the host's HTTP proxy."""
+        other = "http://192.0.2.1:8081/index?q=1"
+        with (
+            running_host_proxy() as proxy,
+            running_agent_proxy(self.fixture, proxy.url()),
+        ):
+            report = self.run_probe(
+                [
+                    Op("get", OpKind.HTTP_GET, UNROUTED_URL),
+                    Op("other", OpKind.HTTP_GET, other),
+                    Op("http_proxy", OpKind.ENV, "http_proxy"),
+                ],
+                agent="claude",
+                extra_env={"http_proxy": proxy.url()},
+            )
+
+        forwarded = "http://192.0.2.1:80/"
+        self.assertEqual(report["get"], request_greeting(forwarded))
+        self.assertEqual(report["other"], request_greeting(other))
+        self.assertEqual(report["http_proxy"], f"http://127.0.0.1:{PROXY_PORT}")
+        self.assertEqual(proxy.targets, [forwarded, other])
+
+    def test_loopback_http_kept_off_agent_proxy(self) -> None:
+        """Send plain HTTP through agent-proxy when the host names no HTTP proxy, except to every spelling of sandbox loopback, sent directly."""
+        urls = [
+            f"http://{host}:{CLOSED_PORT}/"
+            for host in ("127.0.0.1", "localhost", "0.0.0.0", "[::1]", "[::]")
+        ]
+        with (
+            running_host_proxy() as proxy,
+            running_agent_proxy(self.fixture, proxy.url()),
+        ):
+            report = self.run_probe(
+                [
+                    Op("get", OpKind.HTTP_GET, UNROUTED_URL),
+                    *(Op(url, OpKind.HTTP_GET, url) for url in urls),
+                ],
+                agent="claude",
+            )
+
+        forwarded = "http://192.0.2.1:80/"
+        self.assertEqual(
+            report,
+            {"get": request_greeting(forwarded)} | dict.fromkeys(urls, "ECONNREFUSED"),
+        )
+        self.assertEqual(proxy.targets, [forwarded])
 
     def test_host_proxy_on_loopback_refused(self) -> None:
         """Refuse to launch when the host's proxy is on host loopback and agent-proxy does not run."""

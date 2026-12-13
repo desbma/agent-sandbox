@@ -42,7 +42,7 @@ The sandbox and microVM scripts were preceded by experiments with different cont
   - overlayfs, with writes kept in the sandbox: development caches (`cargo`, `uv`...) and build directories (Rust `target/`, Python `.venv`)
   - shadowed by an empty tmpfs, with only an allowlist mounted back: `$HOME`, `/run`, `/tmp`..., and in scratch mode (launch directory under `/tmp`) each agent's session history
 - Gives the agent its own network through [pasta](https://passt.top/): outgoing connections are allowed except to the host's loopback, where only DNS and the optional [`agent-proxy`](#agent-proxy) are reachable, and the ports the agent listens on in 18000-18099 are reachable from the host's loopback
-- Sends the agent's traffic through the host's proxy (`http_proxy`, `https_proxy` and `no_proxy`), HTTPS chained by `agent-proxy` when it runs, and trusts the CA bundle the host's `SSL_CERT_FILE` names when `agent-proxy` does not run
+- Sends the agent's HTTP and HTTPS traffic through `agent-proxy` when it runs, else through the host's proxy (`http_proxy`, `https_proxy` and `no_proxy`), trusting the CA bundle the host's `SSL_CERT_FILE` names
 - Exposes `/dev/kvm` and the host CPU topology
 - Caps the sandbox's RAM and swap usage, in a transient systemd scope
 - Injects a prompt describing the sandbox, appended to the global instructions
@@ -81,8 +81,8 @@ Replace `/usr/bin/claude` by the location of the main Claude Code binary. Use `~
 - Authenticates [`gh`](https://github.com/cli/cli) to the GitHub API without the sandbox ever seeing the token, and passes other traffic unchanged
 - Keeps the token encrypted at rest, as a systemd credential
 - Detects silently dead upstream connections (ie. across a laptop suspend): clients get an error instead of hanging
-- Chains to the host's `http://` proxy, named by `https_proxy` in its environment with its credentials, if any, except for the hosts `no_proxy` lists
-- Can not be used to get around the sandbox's network isolation: connections to the host's loopback are refused, whatever the address spelling (`localhost`, `0.0.0.0`, `[::ffff:127.0.0.1]`, etc.). Through the host's proxy, this holds only if that proxy runs on another machine, as it resolves the names it tunnels to itself
+- Chains HTTPS and plain HTTP alike to the host's `http://` proxy, named by `https_proxy` in its environment with its credentials, if any, except for the hosts, `host:port` pairs and CIDR networks `no_proxy` lists
+- Can not be used to get around the sandbox's network isolation: connections to the host's loopback are refused, whatever the address spelling (`localhost`, `0.0.0.0`, `[::ffff:127.0.0.1]`, etc.). Through the host's proxy, this holds only if that proxy runs on another machine, as it resolves the names it connects to itself
 
 ### Requirements
 

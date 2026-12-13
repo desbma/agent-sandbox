@@ -4,6 +4,7 @@ import asyncio
 import base64
 import collections.abc
 import contextlib
+import dataclasses
 import importlib.machinery
 import importlib.util
 import os
@@ -16,6 +17,7 @@ import types
 import unittest
 import unittest.mock
 from pathlib import Path
+from typing import Self
 
 from proxy_probe import Route, Scenario
 
@@ -156,9 +158,7 @@ class ParentProxyTests(unittest.IsolatedAsyncioTestCase):
         """Ask the parent proxy for a tunnel to the host name, and hand over what follows its answer."""
         async with parent_proxy(ESTABLISHED + b"greeting") as (url, heads):
             with resolving(("192.0.2.1", 443)):
-                reader, writer = await agent_proxy.with_parent_proxy(
-                    asyncio.open_connection, {"https": url}
-                )("api.test", 443)
+                reader, writer = await tunnel_opener(url)("api.test", 443)
             self.assertEqual(await reader.read(), b"greeting")
             writer.close()
         self.assertEqual(
@@ -169,13 +169,23 @@ class ParentProxyTests(unittest.IsolatedAsyncioTestCase):
         """Bracket an IPv6 address in the tunnel request."""
         async with parent_proxy(ESTABLISHED) as (url, heads):
             with resolving(("2001:db8::1", 443, 0, 0)):
-                _reader, writer = await agent_proxy.with_parent_proxy(
-                    asyncio.open_connection, {"https": url}
-                )("2001:db8::1", 443)
+                _reader, writer = await tunnel_opener(url)("2001:db8::1", 443)
             writer.close()
         self.assertEqual(
             heads,
             [b"CONNECT [2001:db8::1]:443 HTTP/1.1\r\nHost: [2001:db8::1]:443\r\n\r\n"],
+        )
+
+    async def test_internationalized_name_encoded(self) -> None:
+        """Name an internationalized host in its IDNA form in the tunnel request."""
+        async with parent_proxy(ESTABLISHED) as (url, heads):
+            with resolving(("192.0.2.1", 443)):
+                _reader, writer = await tunnel_opener(url)("例子.测试", 443)
+            writer.close()
+        target = b"xn--fsqu00a.xn--0zwm56d:443"
+        self.assertEqual(
+            heads,
+            [b"CONNECT " + target + b" HTTP/1.1\r\nHost: " + target + b"\r\n\r\n"],
         )
 
     async def test_unresolvable_name_left_to_parent(self) -> None:
@@ -185,9 +195,7 @@ class ParentProxyTests(unittest.IsolatedAsyncioTestCase):
             with unittest.mock.patch.object(
                 asyncio.get_running_loop(), "getaddrinfo", failure
             ):
-                _reader, writer = await agent_proxy.with_parent_proxy(
-                    asyncio.open_connection, {"https": url}
-                )("api.test", 443)
+                _reader, writer = await tunnel_opener(url)("api.test", 443)
             writer.close()
         self.assertEqual(
             heads, [b"CONNECT api.test:443 HTTP/1.1\r\nHost: api.test:443\r\n\r\n"]
@@ -198,10 +206,13 @@ class ParentProxyTests(unittest.IsolatedAsyncioTestCase):
         async with parent_proxy(ESTABLISHED) as (url, heads):
             with (
                 resolving(("192.0.2.1", 443), ("127.0.0.1", 443)),
-                self.assertRaises(PermissionError),
+                self.assertRaisesRegex(
+                    PermissionError, r"^Refused connection to api\.test,"
+                ),
             ):
                 await agent_proxy.with_parent_proxy(
-                    asyncio.open_connection, {"https": url}
+                    agent_proxy.with_loopback_refusal(asyncio.open_connection),
+                    agent_proxy.ParentProxy.from_proxies({"https": url}),
                 )("api.test", 443)
         self.assertEqual(heads, [])
 
@@ -215,9 +226,7 @@ class ParentProxyTests(unittest.IsolatedAsyncioTestCase):
                     "^Parent proxy refused CONNECT api.test:443: HTTP/1.1 403 Forbidden$",
                 ),
             ):
-                await agent_proxy.with_parent_proxy(
-                    asyncio.open_connection, {"https": url}
-                )("api.test", 443)
+                await tunnel_opener(url)("api.test", 443)
 
     async def test_close_before_answer_reported(self) -> None:
         """Report a parent proxy closing the connection before answering."""
@@ -229,9 +238,7 @@ class ParentProxyTests(unittest.IsolatedAsyncioTestCase):
                     "^Parent proxy closed the connection before answering CONNECT api.test:443$",
                 ),
             ):
-                await agent_proxy.with_parent_proxy(
-                    asyncio.open_connection, {"https": url}
-                )("api.test", 443)
+                await tunnel_opener(url)("api.test", 443)
 
     async def test_unanswered_tunnel_request_abandoned(self) -> None:
         """Give up on a parent proxy leaving the tunnel request unanswered."""
@@ -244,9 +251,7 @@ class ParentProxyTests(unittest.IsolatedAsyncioTestCase):
                     "^Parent proxy left CONNECT api.test:443 unanswered for 0.1 seconds$",
                 ),
             ):
-                await agent_proxy.with_parent_proxy(
-                    asyncio.open_connection, {"https": url}
-                )("api.test", 443)
+                await tunnel_opener(url)("api.test", 443)
         self.assertEqual(
             heads, [b"CONNECT api.test:443 HTTP/1.1\r\nHost: api.test:443\r\n\r\n"]
         )
@@ -255,9 +260,8 @@ class ParentProxyTests(unittest.IsolatedAsyncioTestCase):
         """Authenticate to the parent proxy with the credentials its URL carries."""
         async with parent_proxy(ESTABLISHED) as (url, heads):
             with resolving(("192.0.2.1", 443)):
-                _reader, writer = await agent_proxy.with_parent_proxy(
-                    asyncio.open_connection,
-                    {"https": url.replace("//", "//proxy-user:proxy%40password@")},
+                _reader, writer = await tunnel_opener(
+                    url.replace("//", "//proxy-user:proxy%40password@")
                 )("api.test", 443)
             writer.close()
         credentials = base64.b64encode(b"proxy-user:proxy@password")
@@ -269,21 +273,38 @@ class ParentProxyTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
-    def test_unsupported_parent_scheme_rejected(self) -> None:
-        """Refuse a parent proxy URL whose scheme is not http."""
-        for url in ("https://proxy.example:8443", "socks5://proxy.example:1080"):
+    def test_invalid_parent_url_rejected(self) -> None:
+        """Refuse a parent proxy URL whose scheme is not http, or lacking a host or a port."""
+        for url in (
+            "https://proxy.example:8443",
+            "socks5://proxy.example:1080",
+            "http://:8080",
+            "http://proxy.example",
+        ):
             with self.subTest(url=url), self.assertRaises(ValueError):
-                agent_proxy.with_parent_proxy(unittest.mock.AsyncMock(), {"https": url})
+                agent_proxy.ParentProxy.from_proxies({"https": url})
 
     async def test_no_proxy_host_connected_directly(self) -> None:
         """Connect directly to a host no_proxy exempts, passing other arguments through."""
         open_connection = unittest.mock.AsyncMock()
         await agent_proxy.with_parent_proxy(
-            open_connection, {"https": "http://192.0.2.2:8080", "no": "internal.test"}
+            open_connection,
+            agent_proxy.ParentProxy.from_proxies(
+                {"https": "http://192.0.2.2:8080", "no": "internal.test"}
+            ),
         )("git.internal.test", 443, local_addr=None)
         open_connection.assert_awaited_once_with(
             "git.internal.test", 443, local_addr=None
         )
+
+    async def test_parent_connected_directly(self) -> None:
+        """Connect directly to the parent proxy itself, as for the plain HTTP requests forwarded to it."""
+        open_connection = unittest.mock.AsyncMock()
+        await agent_proxy.with_parent_proxy(
+            open_connection,
+            agent_proxy.ParentProxy.from_proxies({"https": "http://192.0.2.2:8080"}),
+        )("192.0.2.2", 8080)
+        open_connection.assert_awaited_once_with("192.0.2.2", 8080)
 
     async def test_parent_proxy_on_loopback_refused(self) -> None:
         """Refuse tunnels through a parent proxy on this host's loopback without connecting anywhere."""
@@ -301,6 +322,145 @@ class ParentProxyTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(PermissionError):
                 await asyncio.open_connection("192.0.2.1", 443)
         open_connection.assert_not_called()
+
+
+class PlainHttpTests(unittest.IsolatedAsyncioTestCase):
+    """Tests of the plain HTTP requests the proxy forwards to the parent proxy the environment names."""
+
+    async def test_request_forwarded_to_parent(self) -> None:
+        """Send a plain HTTP request to the parent proxy, naming its target in full, with the parent's credentials."""
+        flow = plain_flow("example.test")
+        with (
+            proxy_environment(
+                {
+                    "http_proxy": "http://192.0.2.3:8080",
+                    "https_proxy": "http://proxy-user:pass@192.0.2.2:8080",
+                }
+            ),
+            resolving(("192.0.2.1", 80)),
+        ):
+            await agent_proxy.requestheaders(flow)
+        credentials = base64.b64encode(b"proxy-user:pass").decode()
+        self.assertEqual(
+            Forwarding.of(flow),
+            Forwarding("example.test:80", ("192.0.2.2", 8080), f"Basic {credentials}"),
+        )
+        self.assertTrue(flow.request.stream)
+
+    async def test_ipv6_target_bracketed(self) -> None:
+        """Bracket an IPv6 address in the target of a forwarded request."""
+        flow = plain_flow("2001:db8::1")
+        with (
+            proxy_environment({"https_proxy": "http://192.0.2.2:8080"}),
+            resolving(("2001:db8::1", 80, 0, 0)),
+        ):
+            await agent_proxy.requestheaders(flow)
+        self.assertEqual(
+            Forwarding.of(flow),
+            Forwarding("[2001:db8::1]:80", ("192.0.2.2", 8080), None),
+        )
+
+    async def test_internationalized_name_encoded(self) -> None:
+        """Name an internationalized target host in its IDNA form in a forwarded request."""
+        flow = plain_flow("例子.测试")
+        with (
+            proxy_environment({"https_proxy": "http://192.0.2.2:8080"}),
+            resolving(("192.0.2.1", 80)),
+        ):
+            await agent_proxy.requestheaders(flow)
+        self.assertEqual(
+            Forwarding.of(flow),
+            Forwarding("xn--fsqu00a.xn--0zwm56d:80", ("192.0.2.2", 8080), None),
+        )
+
+    async def test_unresolvable_name_left_to_parent(self) -> None:
+        """Forward a request for a name this host does not resolve to the parent proxy."""
+        flow = plain_flow("example.test")
+        failure = unittest.mock.AsyncMock(side_effect=socket.gaierror("unknown"))
+        with (
+            proxy_environment({"https_proxy": "http://192.0.2.2:8080"}),
+            unittest.mock.patch.object(
+                asyncio.get_running_loop(), "getaddrinfo", failure
+            ),
+        ):
+            await agent_proxy.requestheaders(flow)
+        self.assertEqual(
+            Forwarding.of(flow),
+            Forwarding("example.test:80", ("192.0.2.2", 8080), None),
+        )
+
+    async def test_requests_kept_from_parent(self) -> None:
+        """Leave requests to their target when no parent proxy applies, or when the target reaches this host's loopback."""
+        parent = "http://proxy-user:pass@192.0.2.2:8080"
+        cases = {
+            "no parent": ({}, "example.test", ("192.0.2.1", 80), "http"),
+            "HTTP proxy only": (
+                {"http_proxy": "http://192.0.2.3:8080"},
+                "example.test",
+                ("192.0.2.1", 80),
+                "http",
+            ),
+            "exempt host": (
+                {"https_proxy": parent, "no_proxy": "example.test"},
+                "example.test",
+                ("192.0.2.1", 80),
+                "http",
+            ),
+            "exempt endpoint": (
+                {"https_proxy": parent, "no_proxy": "example.test:80"},
+                "example.test",
+                ("192.0.2.1", 80),
+                "http",
+            ),
+            "exempt network": (
+                {"https_proxy": parent, "no_proxy": "192.0.2.0/24"},
+                "192.0.2.10",
+                ("192.0.2.10", 80),
+                "http",
+            ),
+            "HTTPS request": (
+                {"https_proxy": parent},
+                "example.test",
+                ("192.0.2.1", 80),
+                "https",
+            ),
+            "loopback target": (
+                {"https_proxy": parent},
+                "localhost",
+                ("127.0.0.1", 80),
+                "http",
+            ),
+        }
+        for case, (proxies, host, sockaddr, scheme) in cases.items():
+            flow = plain_flow(host, scheme)
+            with (
+                self.subTest(case=case),
+                proxy_environment(proxies),
+                resolving(sockaddr),
+            ):
+                await agent_proxy.requestheaders(flow)
+                self.assertEqual(Forwarding.of(flow), Forwarding("", (host, 80), None))
+
+    async def test_requests_outside_exemptions_forwarded(self) -> None:
+        """Forward requests to a port or an address outside those the no_proxy entries exempt."""
+        cases = {
+            "other port": ("example.test", "example.test:8080"),
+            "address outside network": ("198.51.100.10", "192.0.2.0/24"),
+        }
+        for case, (host, no_proxy) in cases.items():
+            flow = plain_flow(host)
+            with (
+                self.subTest(case=case),
+                proxy_environment(
+                    {"https_proxy": "http://192.0.2.2:8080", "no_proxy": no_proxy}
+                ),
+                resolving(("198.51.100.10", 80)),
+            ):
+                await agent_proxy.requestheaders(flow)
+                self.assertEqual(
+                    Forwarding.of(flow),
+                    Forwarding(f"{host}:80", ("192.0.2.2", 8080), None),
+                )
 
 
 class ServiceTests(unittest.TestCase):
@@ -363,6 +523,41 @@ def resolving(
     )
 
 
+def plain_flow(host: str, scheme: str = "http") -> types.SimpleNamespace:
+    """Return a stand-in for the flow of a request to host on port 80, as the proxy's request hook sees it."""
+    request = types.SimpleNamespace(
+        scheme=scheme,
+        host=host,
+        port=80,
+        authority="",
+        headers={},
+        stream=False,
+        data=types.SimpleNamespace(host=host, port=80),
+    )
+    return types.SimpleNamespace(
+        request=request, server_conn=types.SimpleNamespace(address=None)
+    )
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Forwarding:
+    """Forwarding state of an HTTP request."""
+
+    authority: str
+    address: tuple[str, int]
+    authorization: str | None
+
+    @classmethod
+    def of(cls, flow: types.SimpleNamespace) -> Self:
+        """Read how the request hook left the request of flow."""
+        request = flow.request
+        return cls(
+            request.authority,
+            (request.data.host, request.data.port),
+            request.headers.get("proxy-authorization"),
+        )
+
+
 def proxy_environment(
     proxies: dict[str, str],
 ) -> contextlib.AbstractContextManager[dict[str, str]]:
@@ -373,6 +568,18 @@ def proxy_environment(
         if not name.lower().endswith("_proxy")
     }
     return unittest.mock.patch.dict(os.environ, kept | proxies, clear=True)
+
+
+def tunnel_opener(
+    url: str,
+) -> collections.abc.Callable[
+    [str, int],
+    collections.abc.Awaitable[tuple[asyncio.StreamReader, asyncio.StreamWriter]],
+]:
+    """Return a connection opener tunneling through the parent proxy at url."""
+    return agent_proxy.with_parent_proxy(
+        asyncio.open_connection, agent_proxy.ParentProxy.from_proxies({"https": url})
+    )
 
 
 @contextlib.asynccontextmanager
@@ -424,11 +631,11 @@ def run_probe(scenario: Scenario, route: Route = Route.DIRECT) -> None:
 
 
 @unittest.skipUnless(INTEGRATION_ENABLED, SKIP_REASON)
-class TunnelTests(unittest.TestCase):
-    """Tests of tunnels through a real proxy."""
+class TrafficTests(unittest.TestCase):
+    """Tests of the traffic through a real proxy."""
 
-    def test_tunnels_to_loopback_refused(self) -> None:
-        """Answer 502 to tunnels to any spelling of loopback without reaching it, while opening others."""
+    def test_loopback_refused(self) -> None:
+        """Answer 502 to tunnels and plain HTTP requests to any spelling of loopback without reaching it, while opening other tunnels."""
         run_probe(Scenario.LOOPBACK_REFUSAL)
 
     def test_server_greeting_relayed(self) -> None:
@@ -438,6 +645,10 @@ class TunnelTests(unittest.TestCase):
     def test_github_api_request_intercepted(self) -> None:
         """Send a GitHub API request upstream with the token, streaming its body there and its response back."""
         run_probe(Scenario.INTERCEPTION)
+
+    def test_plain_http_request_sent(self) -> None:
+        """Send a plain HTTP request to its target, without the token."""
+        run_probe(Scenario.PLAIN_HTTP)
 
     def test_healthy_tunnel_kept_open(self) -> None:
         """Keep a silent tunnel open while its upstream path stays alive."""
@@ -453,11 +664,11 @@ class TunnelTests(unittest.TestCase):
 
 
 @unittest.skipUnless(INTEGRATION_ENABLED, SKIP_REASON)
-class ParentTunnelTests(unittest.TestCase):
-    """Tests of tunnels through a real proxy chained to a parent proxy."""
+class ParentTrafficTests(unittest.TestCase):
+    """Tests of the traffic through a real proxy chained to a parent proxy."""
 
-    def test_tunnels_to_loopback_refused(self) -> None:
-        """Answer 502 to tunnels to any spelling of loopback without asking the parent proxy, while opening others through it."""
+    def test_loopback_refused(self) -> None:
+        """Answer 502 to tunnels and plain HTTP requests to any spelling of loopback without asking the parent proxy, while opening other tunnels through it."""
         run_probe(Scenario.LOOPBACK_REFUSAL, Route.PARENT)
 
     def test_server_greeting_relayed(self) -> None:
@@ -467,6 +678,10 @@ class ParentTunnelTests(unittest.TestCase):
     def test_github_api_request_intercepted(self) -> None:
         """Send a GitHub API request with the token through a tunnel the parent proxy opens by name."""
         run_probe(Scenario.INTERCEPTION, Route.PARENT)
+
+    def test_plain_http_request_forwarded(self) -> None:
+        """Forward a plain HTTP request to the parent proxy as a proxy request naming its target, without the token."""
+        run_probe(Scenario.PLAIN_HTTP, Route.PARENT)
 
     def test_waiting_tunnel_closed(self) -> None:
         """Close a tunnel waiting for an answer once the path to the parent proxy dies."""

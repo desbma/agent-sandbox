@@ -1,4 +1,4 @@
-"""Check how agent-proxy handles the tunnels a client asks for, and the GitHub API requests it intercepts in them.
+"""Check how agent-proxy handles the traffic a client sends it.
 
 Run inside private user, mount and network namespaces: unshare -rnm python3 proxy_probe.py AGENT_PROXY HOST PORT SCENARIO ROUTE
 """
@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 
 # address standing in for a remote upstream server: not loopback, yet local to the namespace
@@ -37,6 +38,8 @@ GREETING = b"greeting\r\n"
 # endpoint whose requests the proxy intercepts, served by the upstream address
 API_HOST = "api.github.com"
 API_PORT = 443
+# port of the endpoint's plain HTTP requests
+API_HTTP_PORT = 80
 # directory of the socket glibc asks for cached host names before reading /etc/hosts
 NSCD_DIRECTORY = Path("/var/run/nscd")
 # GitHub token the proxy reads from its credentials
@@ -46,14 +49,16 @@ FIRST_PART = b"first part, "
 SECOND_PART = b"second part"
 REQUEST_BODY = FIRST_PART + SECOND_PART
 FIRST_CHUNK = b"first chunk"
+PLAIN_BODY = b"plain body"
 
 
 class Scenario(enum.StrEnum):
-    """Tunnel a client asks the proxy for, and what then happens to it."""
+    """Traffic a client sends the proxy, and what then happens to it."""
 
     LOOPBACK_REFUSAL = "loopback-refusal"
     SERVER_GREETING = "server-greeting"
     INTERCEPTION = "interception"
+    PLAIN_HTTP = "plain-http"
     HEALTHY = "healthy"
     WAITING = "waiting"
     UNACKNOWLEDGED = "unacknowledged"
@@ -67,7 +72,7 @@ class Route(enum.StrEnum):
 
 
 class ParentProxy(socketserver.ThreadingTCPServer):
-    """Parent proxy relaying the CONNECT tunnels it is asked for, and recording their targets."""
+    """Parent proxy relaying the proxy requests it receives, and recording their targets."""
 
     daemon_threads = True
     # tunnels whose path died never end: leave their threads behind
@@ -75,23 +80,29 @@ class ParentProxy(socketserver.ThreadingTCPServer):
 
     def __init__(self) -> None:
         """Listen on the parent proxy address."""
-        super().__init__((PARENT, PARENT_PORT), TunnelHandler)
+        super().__init__((PARENT, PARENT_PORT), RelayHandler)
         self.targets: list[str] = []
 
 
-class TunnelHandler(socketserver.BaseRequestHandler):
-    """Relay of one CONNECT tunnel to its target."""
+class RelayHandler(socketserver.BaseRequestHandler):
+    """Relay of one proxy request to its target."""
 
     def handle(self) -> None:
-        """Read the tunnel request, record its target, connect to it, and relay bytes both ways."""
+        """Read the request, record its target, connect to it, pass the request head on unless it asks for a tunnel, and relay bytes both ways."""
         server = self.server
         assert isinstance(server, ParentProxy)
         head = receive_until(self.request, b"", b"\r\n\r\n")
-        target = head.split(b" ", 2)[1].decode()
+        method, target, _ = head.decode().split(" ", 2)
         server.targets.append(target)
-        host, _, port = target.rpartition(":")
+        tunnel = method == "CONNECT"
+        host, _, port = (
+            target if tunnel else urllib.parse.urlsplit(target).netloc
+        ).rpartition(":")
         with socket.create_connection((host.strip("[]"), int(port))) as upstream:
-            self.request.sendall(ESTABLISHED)
+            if tunnel:
+                self.request.sendall(ESTABLISHED)
+            else:
+                upstream.sendall(head)
             relay(self.request, upstream)
 
 
@@ -174,6 +185,16 @@ def open_tunnel(proxy: tuple[str, int], target: str) -> socket.socket:
     if not (response.startswith(b"HTTP/1.1 200 ") and response.endswith(b"\r\n\r\n")):
         raise RuntimeError(f"Unexpected CONNECT response: {response!r}")
     return client
+
+
+def request_plain(proxy: tuple[str, int], target: str) -> bytes:
+    """Send the proxy a plain HTTP request to the host:port target, and return the status line of its response."""
+    with socket.create_connection(proxy) as client:
+        client.sendall(
+            f"GET http://{target}/ HTTP/1.1\r\nHost: {target}\r\n\r\n".encode()
+        )
+        with client.makefile("rb") as response:
+            return response.readline()
 
 
 def run_command(command: collections.abc.Sequence[str]) -> None:
@@ -298,16 +319,17 @@ def stream_api_request(proxy: tuple[str, int], work: Path) -> None:
 
 
 def check_loopback_refusal(proxy: tuple[str, int], upstream: socket.socket) -> None:
-    """Check that the proxy answers 502 to tunnels to loopback without reaching it, while opening a tunnel to another address."""
+    """Check that the proxy answers 502 to tunnels and plain HTTP requests to loopback without reaching it, while opening a tunnel to another address."""
     with socket.create_server(
         ("::", 0), family=socket.AF_INET6, dualstack_ipv6=True
     ) as loopback:
         for target in LOOPBACK_TARGETS:
-            client, response = request_tunnel(
-                proxy, f"{target}:{loopback.getsockname()[1]}"
-            )
+            address = f"{target}:{loopback.getsockname()[1]}"
+            client, response = request_tunnel(proxy, address)
             with client:
                 assert response.startswith(b"HTTP/1.1 502 "), (target, response)
+            response = request_plain(proxy, address)
+            assert response.startswith(b"HTTP/1.1 502 "), (target, response)
         readable, _, _ = select.select([loopback], [], [], 0)
         assert not readable
     with open_tunnel(proxy, f"{UPSTREAM}:{upstream.getsockname()[1]}") as client:
@@ -341,6 +363,21 @@ def check_interception(
     ]
     assert authorizations == [f"Bearer {TOKEN}".encode()], authorizations
     assert body == REQUEST_BODY, body
+
+
+def check_plain_http(proxy: tuple[str, int], upstream: socket.socket) -> None:
+    """Check that a plain HTTP request to the GitHub API reaches it without the proxy's token, and that its response comes back."""
+    with contextlib.closing(http.client.HTTPConnection(*proxy)) as client:
+        client.request("GET", f"http://{API_HOST}/")
+        connection, _ = upstream.accept()
+        with connection:
+            head = receive_until(connection, b"", b"\r\n\r\n")
+            connection.sendall(
+                f"HTTP/1.1 200 OK\r\nContent-Length: {len(PLAIN_BODY)}\r\n\r\n".encode()
+                + PLAIN_BODY
+            )
+        assert client.getresponse().read() == PLAIN_BODY
+    assert TOKEN.encode() not in head, head
 
 
 def check_upstream_fate(
@@ -384,19 +421,24 @@ def run_scenario(
         check_server_greeting(proxy, upstream)
     elif scenario is Scenario.INTERCEPTION:
         check_interception(proxy, upstream, work)
+    elif scenario is Scenario.PLAIN_HTTP:
+        check_plain_http(proxy, upstream)
     else:
         check_upstream_fate(proxy, upstream, scenario, route)
 
 
 def main() -> None:
-    """Run a scenario against a fresh proxy and check how the proxy handles its tunnel."""
+    """Run a scenario against a fresh proxy and check how the proxy handles its traffic."""
     agent_proxy, host, port = sys.argv[1:4]
     scenario = Scenario(sys.argv[4])
     route = Route(sys.argv[5])
     proxy = (host, int(port))
     socket.setdefaulttimeout(SETUP_TIMEOUT_SECONDS)
     configure_namespace()
-    upstream_port = API_PORT if scenario is Scenario.INTERCEPTION else 0
+    upstream_port = {
+        Scenario.INTERCEPTION: API_PORT,
+        Scenario.PLAIN_HTTP: API_HTTP_PORT,
+    }.get(scenario, 0)
     with (
         socket.create_server((UPSTREAM, upstream_port)) as upstream,
         tempfile.TemporaryDirectory() as work_dir,
@@ -405,13 +447,15 @@ def main() -> None:
         work = Path(work_dir)
         if scenario is Scenario.INTERCEPTION:
             prepare_interception(work)
+        elif scenario is Scenario.PLAIN_HTTP:
+            resolve_api_host(work)
+            (work / "github_token").write_text(TOKEN)
         with running_proxy(agent_proxy, proxy, work, route):
             run_scenario(proxy, upstream, work, scenario, route)
-        expected = (
-            f"{API_HOST}:{API_PORT}"
-            if scenario is Scenario.INTERCEPTION
-            else f"{UPSTREAM}:{upstream.getsockname()[1]}"
-        )
+        expected = {
+            Scenario.INTERCEPTION: f"{API_HOST}:{API_PORT}",
+            Scenario.PLAIN_HTTP: f"http://{API_HOST}:{API_HTTP_PORT}/",
+        }.get(scenario, f"{UPSTREAM}:{upstream.getsockname()[1]}")
         assert parent.targets == ([expected] if route is Route.PARENT else []), (
             parent.targets
         )

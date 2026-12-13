@@ -1457,12 +1457,14 @@ class ProxyTests(unittest.TestCase):
         return bundle
 
     def test_mount_and_env_with_ca_bundle(self) -> None:
-        """Expose the CA bundle and route gh through the proxy when it runs, leaving the host's HTTPS proxy to it."""
+        """Expose the CA bundle and route HTTP, HTTPS and gh through the proxy when it runs, leaving the host's proxies to it."""
         bundle = self.make_proxy_ca_bundle()
 
         module = load_launcher(
             {
                 "https_proxy": "http://127.0.0.1:8080",
+                "http_proxy": "http://192.0.2.3:8080",
+                "no_proxy": "internal.test",
                 "SSL_CERT_FILE": "/etc/host-ca.crt",
             }
         )
@@ -1475,37 +1477,14 @@ class ProxyTests(unittest.TestCase):
             module.PROXY_ENV,
             {
                 "GH_TOKEN": "agent-proxy-placeholder",
+                "http_proxy": "http://127.0.0.1:8085",
                 "HTTPS_PROXY": "http://127.0.0.1:8085",
-                "NO_PROXY": "127.0.0.1,localhost",
+                "NO_PROXY": "127.0.0.1,localhost,0.0.0.0,::1,[::1],::,[::]",
                 "SSL_CERT_FILE": str(bundle),
             },
         )
         self.assertEqual(
             module.PASTA_ARGS[module.PASTA_ARGS.index("-T") + 1], "53,8085"
-        )
-
-    def test_host_http_proxy_kept_with_ca_bundle(self) -> None:
-        """Send plain HTTP traffic through the host's HTTP proxy while agent-proxy carries HTTPS."""
-        bundle = self.make_proxy_ca_bundle()
-
-        module = load_launcher(
-            {
-                "https_proxy": "http://192.0.2.2:8080",
-                "http_proxy": "http://192.0.2.3:8080",
-                "no_proxy": "internal.test",
-            }
-        )
-
-        self.assertEqual(
-            module.PROXY_ENV,
-            {
-                "GH_TOKEN": "agent-proxy-placeholder",
-                "HTTPS_PROXY": "http://127.0.0.1:8085",
-                "NO_PROXY": "127.0.0.1,localhost",
-                "SSL_CERT_FILE": str(bundle),
-                "http_proxy": "http://192.0.2.3:8080",
-                "no_proxy": "internal.test,127.0.0.1,localhost",
-            },
         )
 
     def test_host_ca_bundle_trusted_without_proxy_ca_bundle(self) -> None:
@@ -1534,7 +1513,7 @@ class ProxyTests(unittest.TestCase):
             {
                 "https_proxy": "http://192.0.2.2:8080",
                 "http_proxy": "http://192.0.2.3:8080",
-                "no_proxy": "internal.test,127.0.0.1,localhost",
+                "no_proxy": "internal.test,127.0.0.1,localhost,0.0.0.0,::1,[::1],::,[::]",
             },
         )
 
@@ -1542,7 +1521,10 @@ class ProxyTests(unittest.TestCase):
         """Keep loopback off the host's proxy when the host exempts no host."""
         self.assertEqual(
             launcher.host_proxy_env({"https": "http://192.0.2.2:8080"}),
-            {"https_proxy": "http://192.0.2.2:8080", "no_proxy": "127.0.0.1,localhost"},
+            {
+                "https_proxy": "http://192.0.2.2:8080",
+                "no_proxy": "127.0.0.1,localhost,0.0.0.0,::1,[::1],::,[::]",
+            },
         )
 
     def test_host_proxies_bypassed_for_every_host(self) -> None:

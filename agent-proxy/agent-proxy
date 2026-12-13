@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import contextlib
 import functools
 import ipaddress
 import os
@@ -15,7 +14,7 @@ import socket
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import TYPE_CHECKING, Concatenate
+from typing import TYPE_CHECKING, Concatenate, NamedTuple, Self
 
 if TYPE_CHECKING:
     import collections.abc
@@ -46,6 +45,64 @@ type Streams = tuple[asyncio.StreamReader, asyncio.StreamWriter]
 type TcpOpener[**P] = collections.abc.Callable[
     Concatenate[str, int, P], collections.abc.Awaitable[Streams]
 ]
+
+
+# a named tuple, as dataclasses look their module up in sys.modules, where mitmproxy does not register scripts
+class ParentProxy(NamedTuple):
+    """HTTP proxy the proxy chains its upstream traffic to."""
+
+    address: tuple[str, int]
+    # Proxy-Authorization header value, None when the proxy URL carries no credentials
+    authorization: str | None
+    # proxy variables naming the parent proxy and the hosts it does not serve
+    proxies: dict[str, str]
+    # networks of the no_proxy entries, exempting the IP addresses they contain
+    exempt_networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]
+
+    @classmethod
+    def from_proxies(cls, proxies: dict[str, str]) -> Self:
+        """Build the parent proxy from the HTTPS proxy URL of proxies, with the credentials it carries."""
+        url = urllib.parse.urlsplit(proxies["https"])
+        if url.scheme != "http":
+            raise ValueError(f"Unsupported parent proxy scheme: {url.scheme}")
+        if url.hostname is None or url.port is None:
+            raise ValueError("Parent proxy URL lacks a host or a port")
+        authorization = None
+        if url.username is not None:
+            credentials = f"{urllib.parse.unquote(url.username)}:{urllib.parse.unquote(url.password or '')}"
+            authorization = f"Basic {base64.b64encode(credentials.encode()).decode()}"
+        networks = tuple(
+            ipaddress.ip_network(entry.strip(), strict=False)
+            for entry in proxies.get("no", "").split(",")
+            if "/" in entry
+        )
+        return cls((url.hostname, url.port), authorization, proxies, networks)
+
+    def exempts(self, host: str, port: int) -> bool:
+        """Tell whether the no_proxy entry of the proxy variables exempts host:port."""
+        # unbracketed, as urllib splits the port off at the last colon
+        if urllib.request.proxy_bypass(f"{host}:{port}", self.proxies):
+            return True
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            # a name, which no network contains
+            return False
+        return any(address in network for network in self.exempt_networks)
+
+    async def serves(self, host: str, port: int) -> bool:
+        """Tell whether to send traffic for host:port to the parent proxy: unless host:port is exempt or host resolves to this host's loopback."""
+        if self.exempts(host, port):
+            return False
+        try:
+            await outward_addresses(host, port)
+        except PermissionError:
+            # left to the connection opener, which refuses it
+            return False
+        except socket.gaierror:
+            # a name this host does not resolve cannot reach its loopback: the parent proxy resolves it
+            pass
+        return True
 
 
 @functools.cache
@@ -98,40 +155,37 @@ def with_loopback_refusal[**P](open_connection: TcpOpener[P]) -> TcpOpener[P]:
     return open_outward_connection
 
 
+def authority(host: str, port: int) -> str:
+    """Return the host:port authority of a request target, bracketing an IPv6 host and IDNA-encoding a name."""
+    return (
+        f"[{host}]:{port}" if ":" in host else f"{host.encode('idna').decode()}:{port}"
+    )
+
+
 def with_parent_proxy[**P](
-    open_connection: TcpOpener[P], proxies: dict[str, str]
+    open_connection: TcpOpener[P], parent: ParentProxy
 ) -> TcpOpener[P]:
-    """Wrap a TCP connection opener to tunnel through the HTTPS proxy of proxies, with the credentials its URL carries, except to the hosts their no_proxy entry exempts."""
-    parent = urllib.parse.urlsplit(proxies["https"])
-    parent_host, parent_port = parent.hostname, parent.port
-    if parent.scheme != "http":
-        raise ValueError(f"Unsupported parent proxy scheme: {parent.scheme}")
-    if parent_host is None or parent_port is None:
-        raise ValueError("Parent proxy URL lacks a host or a port")
+    """Wrap a TCP connection opener to tunnel through parent, except to parent itself and to the targets it does not serve."""
     # request header line authenticating to the parent proxy, empty when its URL carries no credentials
-    authorization = ""
-    if parent.username is not None:
-        credentials = f"{urllib.parse.unquote(parent.username)}:{urllib.parse.unquote(parent.password or '')}"
-        authorization = f"Proxy-Authorization: Basic {base64.b64encode(credentials.encode()).decode()}\r\n"
+    authorization = (
+        ""
+        if parent.authorization is None
+        else f"Proxy-Authorization: {parent.authorization}\r\n"
+    )
 
     async def open_tunnel(
         host: str, port: int, /, *args: P.args, **kwargs: P.kwargs
     ) -> Streams:
-        """Unless host resolves to this host's loopback, ask the parent proxy for a tunnel to host:port by name."""
-        if urllib.request.proxy_bypass(host, proxies):
+        """Ask the parent proxy for a tunnel to host:port by name, if it serves host:port, else connect directly."""
+        if (host, port) == parent.address or not await parent.serves(host, port):
             return await open_connection(host, port, *args, **kwargs)
-        # a name this host does not resolve cannot reach its loopback: the parent proxy resolves it
-        with contextlib.suppress(socket.gaierror):
-            await outward_addresses(host, port)
-        reader, writer = await open_connection(
-            parent_host, parent_port, *args, **kwargs
-        )
-        authority = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+        reader, writer = await open_connection(*parent.address, *args, **kwargs)
+        target = authority(host, port)
         writer.write(
-            f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{authorization}\r\n".encode()
+            f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{authorization}\r\n".encode()
         )
         try:
-            await read_tunnel_answer(reader, authority)
+            await read_tunnel_answer(reader, target)
         except BaseException:
             writer.close()
             raise
@@ -184,6 +238,12 @@ def with_dead_peer_detection[**P](
     return open_bounded_connection
 
 
+def parent_proxy() -> ParentProxy | None:
+    """Return the parent proxy the environment names, if any."""
+    proxies = urllib.request.getproxies_environment()
+    return ParentProxy.from_proxies(proxies) if "https" in proxies else None
+
+
 def trusted_ca_bundle() -> Path:
     """Return the CA bundle the service trusts, the one its SSL_CERT_FILE names, else the system's."""
     return Path(os.environ.get("SSL_CERT_FILE", SYSTEM_CA_BUNDLE))
@@ -194,9 +254,9 @@ def load(_loader: addonmanager.Loader) -> None:
     open_connection = with_dead_peer_detection(
         with_loopback_refusal(asyncio.streams.open_connection)
     )
-    proxies = urllib.request.getproxies_environment()
-    if "https" in proxies:
-        open_connection = with_parent_proxy(open_connection, proxies)
+    parent = parent_proxy()
+    if parent is not None:
+        open_connection = with_parent_proxy(open_connection, parent)
     # ty types a module's function attribute as that very function, which no wrapper can match
     asyncio.open_connection = open_connection  # ty: ignore[invalid-assignment]
 
@@ -207,12 +267,24 @@ def running() -> None:
     bundle.write_bytes(trusted_ca_bundle().read_bytes() + b"\n" + CA_CERT.read_bytes())
 
 
-def requestheaders(flow: http.HTTPFlow) -> None:
-    """Inject the token on requests whose upstream is the GitHub API, and stream their body (mitmproxy hook)."""
-    flow.request.stream = True
+async def requestheaders(flow: http.HTTPFlow) -> None:
+    """Inject the token on requests whose upstream is the GitHub API, send plain HTTP requests the parent proxy serves to it, and stream their body (mitmproxy hook)."""
+    request = flow.request
+    request.stream = True
     address = flow.server_conn.address
     if address is not None and address[0] == GITHUB_API_HOST:
-        flow.request.headers["authorization"] = f"Bearer {github_token()}"
+        request.headers["authorization"] = f"Bearer {github_token()}"
+    parent = parent_proxy()
+    if (
+        request.scheme == "http"
+        and parent is not None
+        and await parent.serves(request.host, request.port)
+    ):
+        # the request line names the target in full, and the connection goes to the parent proxy
+        request.authority = authority(request.host, request.port)
+        request.data.host, request.data.port = parent.address
+        if parent.authorization is not None:
+            request.headers["proxy-authorization"] = parent.authorization
 
 
 def responseheaders(flow: http.HTTPFlow) -> None:

@@ -891,21 +891,19 @@ TRUSTED_CA_BUNDLE: Path | None = (
 PROXY_MOUNTS: list[Mount] = (
     [] if TRUSTED_CA_BUNDLE is None else [Mount(TRUSTED_CA_BUNDLE, MountKind.BIND_RO)]
 )
-# no_proxy entries keeping sandbox loopback traffic off proxies
-LOOPBACK_NO_PROXY = "127.0.0.1,localhost"
-HOST_PROXIES = urllib.request.getproxies_environment()
-# agent-proxy carries HTTPS, chaining it to the host's HTTPS proxy, and the host's other proxies serve the sandbox directly
+# no_proxy entries keeping sandbox loopback traffic off proxies, IPv6 addresses both bare and bracketed as clients match either
+LOOPBACK_NO_PROXY = "127.0.0.1,localhost,0.0.0.0,::1,[::1],::,[::]"
+# agent-proxy carries HTTP and HTTPS when it runs, else the host's proxies serve the sandbox directly
 PROXY_ENV: dict[str, str] = (
     {
         "GH_TOKEN": GH_PLACEHOLDER_TOKEN,
+        # lowercase, the only spelling curl reads for HTTP
+        "http_proxy": f"http://{PROXY_ADDRESS}",
         "HTTPS_PROXY": f"http://{PROXY_ADDRESS}",
         "NO_PROXY": LOOPBACK_NO_PROXY,
     }
-    | host_proxy_env(
-        {scheme: url for scheme, url in HOST_PROXIES.items() if scheme != "https"}
-    )
     if PROXY_ACTIVE
-    else host_proxy_env(HOST_PROXIES)
+    else host_proxy_env(urllib.request.getproxies_environment())
 ) | ({} if TRUSTED_CA_BUNDLE is None else {"SSL_CERT_FILE": str(TRUSTED_CA_BUNDLE)})
 
 # host xdg-open forwarding

@@ -11,6 +11,7 @@ import socket
 import stat
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -50,6 +51,7 @@ class OpKind(enum.Enum):
     SERVE = enum.auto()
     LISTEN = enum.auto()
     PROXY_TUNNEL = enum.auto()
+    HTTP_GET = enum.auto()
 
 
 def errno_name(exc: OSError) -> str:
@@ -154,6 +156,18 @@ def proxy_tunnel(target: str) -> str:
     return carried.decode() if status.split()[1:2] == ["200"] else status
 
 
+def http_get(url: str) -> str:
+    """Fetch a plain HTTP url, through the proxy the environment names for it, and return the response body, else the error."""
+    try:
+        with urllib.request.urlopen(url, timeout=NETWORK_TIMEOUT_SECONDS) as response:
+            return response.read().decode()
+    except urllib.error.URLError as exc:
+        # a request failing to connect wraps the connection error
+        return errno_name(exc.reason) if isinstance(exc.reason, OSError) else str(exc)
+    except OSError as exc:
+        return errno_name(exc)
+
+
 @dataclasses.dataclass(frozen=True, slots=True)
 class Op:
     """A labelled observation to run inside the sandbox."""
@@ -188,6 +202,7 @@ class Op:
         OpKind.SERVE: attempt(serve),
         OpKind.LISTEN: attempt(listen),
         OpKind.PROXY_TUNNEL: proxy_tunnel,
+        OpKind.HTTP_GET: http_get,
     }
 
     def run(self) -> bool | str | list[str] | None:

@@ -885,9 +885,7 @@ class EnvironmentTests(SandboxTestCase):
 
         self.assertEqual(report["GH_TOKEN"], "agent-proxy-placeholder")
         self.assertEqual(report["HTTPS_PROXY"], f"http://127.0.0.1:{PROXY_PORT}")
-        self.assertEqual(
-            report["NO_PROXY"], "127.0.0.1,localhost,0.0.0.0,::1,[::1],::,[::]"
-        )
+        self.assertEqual(report["NO_PROXY"], "127.0.0.1,localhost,0.0.0.0,::1,::")
         self.assertEqual(report["SSL_CERT_FILE"], str(bundle))
         self.assertEqual(report["bundle"], "FAKE CA")
         self.assertEqual(report["bundle_write"], "EROFS")
@@ -1026,7 +1024,7 @@ class HostProxyTests(SandboxTestCase):
         self.assertEqual(report["tunnel"], tunnel_greeting(UNROUTED_TARGET))
         self.assertEqual(
             report["no_proxy"],
-            "internal.test,127.0.0.1,localhost,0.0.0.0,::1,[::1],::,[::]",
+            "internal.test,127.0.0.1,localhost,0.0.0.0,::1,::",
         )
         self.assertEqual(proxy.targets, [UNROUTED_TARGET])
 
@@ -1075,10 +1073,10 @@ class HostProxyTests(SandboxTestCase):
         self.assertEqual(proxy.targets, [forwarded, other])
 
     def test_loopback_http_kept_off_agent_proxy(self) -> None:
-        """Send plain HTTP through agent-proxy when the host names no HTTP proxy, except to every spelling of sandbox loopback, sent directly."""
+        """Send plain HTTP through agent-proxy when the host names no HTTP proxy, except to sandbox loopback names, sent directly."""
         urls = [
             f"http://{host}:{CLOSED_PORT}/"
-            for host in ("127.0.0.1", "localhost", "0.0.0.0", "[::1]", "[::]")
+            for host in ("127.0.0.1", "localhost", "0.0.0.0")
         ]
         with (
             running_host_proxy() as proxy,

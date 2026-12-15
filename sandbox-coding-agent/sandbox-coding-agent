@@ -891,8 +891,8 @@ TRUSTED_CA_BUNDLE: Path | None = (
 PROXY_MOUNTS: list[Mount] = (
     [] if TRUSTED_CA_BUNDLE is None else [Mount(TRUSTED_CA_BUNDLE, MountKind.BIND_RO)]
 )
-# no_proxy entries keeping sandbox loopback traffic off proxies, IPv6 addresses both bare and bracketed as clients match either
-LOOPBACK_NO_PROXY = "127.0.0.1,localhost,0.0.0.0,::1,[::1],::,[::]"
+# no_proxy entries keeping sandbox loopback traffic off proxies, IPv6 addresses only bare: httpx rejects bracketed ones
+LOOPBACK_NO_PROXY = "127.0.0.1,localhost,0.0.0.0,::1,::"
 # agent-proxy carries HTTP and HTTPS when it runs, else the host's proxies serve the sandbox directly
 PROXY_ENV: dict[str, str] = (
     {

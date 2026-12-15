@@ -1479,7 +1479,7 @@ class ProxyTests(unittest.TestCase):
                 "GH_TOKEN": "agent-proxy-placeholder",
                 "http_proxy": "http://127.0.0.1:8085",
                 "HTTPS_PROXY": "http://127.0.0.1:8085",
-                "NO_PROXY": "127.0.0.1,localhost,0.0.0.0,::1,[::1],::,[::]",
+                "NO_PROXY": "127.0.0.1,localhost,0.0.0.0,::1,::",
                 "SSL_CERT_FILE": str(bundle),
             },
         )
@@ -1513,7 +1513,7 @@ class ProxyTests(unittest.TestCase):
             {
                 "https_proxy": "http://192.0.2.2:8080",
                 "http_proxy": "http://192.0.2.3:8080",
-                "no_proxy": "internal.test,127.0.0.1,localhost,0.0.0.0,::1,[::1],::,[::]",
+                "no_proxy": "internal.test,127.0.0.1,localhost,0.0.0.0,::1,::",
             },
         )
 
@@ -1523,7 +1523,7 @@ class ProxyTests(unittest.TestCase):
             launcher.host_proxy_env({"https": "http://192.0.2.2:8080"}),
             {
                 "https_proxy": "http://192.0.2.2:8080",
-                "no_proxy": "127.0.0.1,localhost,0.0.0.0,::1,[::1],::,[::]",
+                "no_proxy": "127.0.0.1,localhost,0.0.0.0,::1,::",
             },
         )
 
@@ -1537,6 +1537,17 @@ class ProxyTests(unittest.TestCase):
     def test_no_host_proxy(self) -> None:
         """Set no proxy variable when the host has no HTTP or HTTPS proxy."""
         self.assertEqual(launcher.host_proxy_env({"no": "internal.test"}), {})
+
+    def test_loopback_no_proxy_unbracketed(self) -> None:
+        """List loopback IPv6 addresses in no_proxy without brackets."""
+        self.assertEqual(
+            [
+                entry
+                for entry in launcher.LOOPBACK_NO_PROXY.split(",")
+                if entry.startswith("[")
+            ],
+            [],
+        )
 
     def test_host_proxy_on_loopback_refused(self) -> None:
         """Exit when a host proxy is on host loopback, which the sandbox does not reach."""

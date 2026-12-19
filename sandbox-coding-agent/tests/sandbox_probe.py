@@ -41,6 +41,8 @@ class OpKind(enum.Enum):
     LISTDIR = enum.auto()
     WRITE = enum.auto()
     RENAME_OVER = enum.auto()
+    REPLACE_LINK_TARGET = enum.auto()
+    UNLINK = enum.auto()
     WAIT_FOR = enum.auto()
     ENV = enum.auto()
     CWD = enum.auto()
@@ -192,6 +194,10 @@ class Op:
         OpKind.LISTDIR: lambda arg: sorted(p.name for p in Path(arg).iterdir()),
         OpKind.WRITE: attempt(lambda arg: Path(arg).write_text("canary")),
         OpKind.RENAME_OVER: attempt(rename_over),
+        OpKind.REPLACE_LINK_TARGET: attempt(
+            lambda arg: rename_over(str(Path(arg).resolve()))
+        ),
+        OpKind.UNLINK: attempt(os.unlink),
         OpKind.WAIT_FOR: attempt(wait_for),
         OpKind.ENV: os.environ.get,
         OpKind.CWD: lambda _arg: str(Path.cwd()),

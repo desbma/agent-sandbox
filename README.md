@@ -51,7 +51,7 @@ The sandbox and microVM scripts were preceded by experiments with different cont
 
 ### Requirements
 
-- [Bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`)
+- [Bubblewrap](https://github.com/containers/bubblewrap) 0.13+ (`bwrap`)
 - passt (`pasta`)
 - Python 3.13+
 - systemd 254+, with a user manager (`systemd-run --user`)

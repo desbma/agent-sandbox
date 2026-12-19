@@ -48,8 +48,6 @@ SYS_CPU_ONLINE = Path("/sys/devices/system/cpu/online")
 PACMAN_DB_DIR = Path("/var/lib/pacman")
 # sandbox path of the host hax state dir under an auth profile
 HAX_PROFILE_STATE_DIR = Path("/run/sandbox-coding-agent/hax-state")
-# sandbox path of the host codex credentials dir under an auth profile
-CODEX_PROFILE_STATE_DIR = Path("/run/sandbox-coding-agent/codex-state")
 # the port the launcher forwards to agent-proxy (its PROXY_PORT constant)
 PROXY_PORT = 8085
 # the sandbox ports the launcher forwards from host loopback (its FORWARDED_PORTS constant)
@@ -1503,12 +1501,9 @@ class AgentSpecificTests(SandboxTestCase):
         login = self.run_launcher(
             [
                 Op("credentials", OpKind.READ, sandbox_credentials),
-                # codex stages its credentials beside the file the link chain resolves to
-                Op(
-                    "login",
-                    OpKind.RENAME_OVER,
-                    CODEX_PROFILE_STATE_DIR / "auth-pro.json",
-                ),
+                # codex's login removes its credentials, then saves through their link chain
+                Op("logout", OpKind.UNLINK, sandbox_credentials),
+                Op("save", OpKind.REPLACE_LINK_TARGET, sandbox_credentials),
             ],
             agent="codex",
             agent_args=["login"],
@@ -1516,7 +1511,10 @@ class AgentSpecificTests(SandboxTestCase):
         )
 
         self.assertEqual(login.returncode, 0)
-        self.assertEqual(json.loads(login.stdout), {"credentials": "{}", "login": "ok"})
+        self.assertEqual(
+            json.loads(login.stdout),
+            {"credentials": "{}", "logout": "EBUSY", "save": "ok"},
+        )
         # the login the message asks for must reach the profile, not the default account
         self.assertEqual(profile.read_text(), "canary")
         # the default account stays a link to credentials no login has written yet
@@ -1635,19 +1633,24 @@ class AgentSpecificTests(SandboxTestCase):
             (self.fixture.config_home / "codex/config.toml").read_text(), "canary"
         )
 
-    def test_codex_credentials_replaced_through_their_link(self) -> None:
-        """Persist the default codex credentials replaced in the dir their link points into."""
-        sandbox_home = self.fixture.home / ".codex"
+    def test_codex_credentials_link_survives_a_login(self) -> None:
+        """Persist a codex login through the default credentials link, keeping the link in place."""
+        sandbox_credentials = self.fixture.home / ".codex/auth.json"
 
         report = self.run_probe(
             [
-                Op("link", OpKind.READLINK, sandbox_home / "auth.json"),
-                Op("refresh", OpKind.RENAME_OVER, sandbox_home / "auth.d/auth.json"),
+                Op("replace", OpKind.RENAME_OVER, sandbox_credentials),
+                Op("logout", OpKind.UNLINK, sandbox_credentials),
+                Op("save", OpKind.REPLACE_LINK_TARGET, sandbox_credentials),
             ],
             agent="codex",
         )
 
-        self.assertEqual(report, {"link": "auth.d/auth.json", "refresh": "ok"})
+        self.assertEqual(report, {"replace": "EBUSY", "logout": "EBUSY", "save": "ok"})
+        self.assertEqual(
+            (self.fixture.config_home / "codex/auth.json").readlink(),
+            Path("auth.d/auth.json"),
+        )
         self.assertEqual(
             (self.fixture.config_home / "codex/auth.d/auth.json").read_text(), "canary"
         )

@@ -14,6 +14,7 @@
 
 import collections.abc
 import contextlib
+import ctypes
 import dataclasses
 import enum
 import grp
@@ -330,7 +331,7 @@ def link_codex_auth(auth_dir: Path) -> None:
         for file in list(home.glob("auth*.json")):
             if not file.is_symlink():
                 file.rename(auth_dir / file.name)
-    # a logout deletes the link
+    # a codex run outside the sandbox, the only one able to remove the link, may have deleted it
     with contextlib.suppress(FileExistsError):
         link.symlink_to(target)
     if not link.is_symlink() or (link.readlink() != target):
@@ -656,6 +657,25 @@ def enter_network_namespace(pasta_args: list[str]) -> None:
     _, status = os.waitpid(helper, 0)
     if os.waitstatus_to_exitcode(status) != 0:
         fatal_error("Failed to set up the sandbox network")
+
+
+def pin_link(link: Path) -> None:
+    """Prevent this process and its descendants from removing or replacing the symlink at link.
+
+    Needs the capability to mount in the current user namespace.
+    """
+    os.unshare(os.CLONE_NEWNS)
+    libc = ctypes.CDLL(None, use_errno=True)
+    path = os.fsencode(link)
+    # bind-mount the link onto itself: a mount point can be neither unlinked nor renamed over
+    tree = libc.open_tree(
+        AT_FDCWD, path, OPEN_TREE_CLONE | os.O_CLOEXEC | AT_SYMLINK_NOFOLLOW
+    )
+    if (tree < 0) or (
+        libc.move_mount(tree, b"", AT_FDCWD, path, MOVE_MOUNT_F_EMPTY_PATH) < 0
+    ):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(link))
 
 
 def memory_caps(meminfo: str) -> MemoryCaps:
@@ -1015,6 +1035,12 @@ FORWARDED_PORTS = range(18000, 18100)
 BYTES_PER_GIB = 1024**3
 # lowest sandbox RAM cap, unless the host has less RAM
 RAM_CAP_FLOOR = 8 * BYTES_PER_GIB
+
+# open_tree(2) and move_mount(2) arguments, from the kernel's uapi headers
+AT_FDCWD = -100
+AT_SYMLINK_NOFOLLOW = 0x100
+OPEN_TREE_CLONE = 1
+MOVE_MOUNT_F_EMPTY_PATH = 4
 
 # global dynamically generated AGENTS.md
 GLOBAL_AGENTS_MD_INTRO = f"""## Sandbox environment
@@ -1402,4 +1428,7 @@ if __name__ == "__main__":
     if DEBUG:
         sys.stderr.write(f"{shlex.join(pasta_args)}\n{shlex.join(command)}\n")
     enter_network_namespace(pasta_args)
+    if "codex" in provisioned:
+        # once in the user namespace granting the capability to mount
+        pin_link(CODEX_AUTH_DIR.parent / "auth.json")
     os.execv("/usr/bin/systemd-run", command)

@@ -4,6 +4,7 @@ import atexit
 import collections.abc
 import contextlib
 import dataclasses
+import errno
 import grp
 import importlib.machinery
 import importlib.util
@@ -1007,6 +1008,27 @@ class LinkCodexAuthTests(TempDirTestCase):
 
         self.assertEqual(self.link.lstat().st_ino, link_inode)
         self.assertEqual(self.link.readlink(), Path("auth.d/auth.json"))
+
+    def test_pin_failures(self) -> None:
+        """Report the first failed mount operation with its errno and link path."""
+        for tree, error, move_calls in ((-1, errno.ENOENT, 0), (3, errno.EPERM, 1)):
+            with (
+                self.subTest(tree=tree),
+                unittest.mock.patch.object(os, "unshare"),
+                unittest.mock.patch.object(launcher, "ctypes") as ffi,
+            ):
+                libc = ffi.CDLL.return_value
+                libc.open_tree.return_value = tree
+                libc.move_mount.return_value = -1
+                ffi.get_errno.return_value = error
+
+                with self.assertRaises(OSError) as caught:
+                    launcher.pin_link(self.link)
+
+                ffi.CDLL.assert_called_once_with(None, use_errno=True)
+                self.assertEqual(libc.move_mount.call_count, move_calls)
+                self.assertEqual(caught.exception.errno, error)
+                self.assertEqual(caught.exception.filename, str(self.link))
 
     def test_refuses_regular_credentials_beside_the_auth_dir(self) -> None:
         """Fail on default credentials a login wrote in place of the link."""

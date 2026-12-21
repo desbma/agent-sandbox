@@ -1637,7 +1637,7 @@ class ScopedCommandTests(unittest.TestCase):
     """Tests of the command starting bwrap in a transient systemd scope."""
 
     def test_command(self) -> None:
-        """Run bwrap in a user scope holding the memory caps, its arguments passed verbatim."""
+        """Run bwrap in a background user scope holding the memory caps, its arguments passed verbatim."""
         caps = launcher.MemoryCaps(ram=8 * BYTES_PER_GIB, swap=4 * BYTES_PER_GIB)
 
         command = launcher.scoped_command(
@@ -1652,14 +1652,12 @@ class ScopedCommandTests(unittest.TestCase):
                 "--scope",
                 "--quiet",
                 "--collect",
+                "--slice=background.slice",
                 "--expand-environment=no",
                 f"--description=claude sandbox in {launcher.CWD}",
-                "-p",
-                f"MemoryMax={8 * BYTES_PER_GIB}",
-                "-p",
-                f"MemorySwapMax={4 * BYTES_PER_GIB}",
-                "-p",
-                "OOMPolicy=continue",
+                f"--property=MemoryMax={8 * BYTES_PER_GIB}",
+                f"--property=MemorySwapMax={4 * BYTES_PER_GIB}",
+                "--property=OOMPolicy=continue",
                 "--",
                 "/usr/bin/bwrap",
                 "--setenv",

@@ -693,21 +693,19 @@ def memory_caps(meminfo: str) -> MemoryCaps:
 
 
 def scoped_command(bwrap_args: list[str], caps: MemoryCaps) -> list[str]:
-    """Return the command running bwrap in a transient systemd user scope holding the memory caps."""
+    """Return the command running bwrap in a transient background systemd user scope holding the memory caps."""
     return [
         "systemd-run",
         "--user",
         "--scope",
         "--quiet",
         "--collect",
+        "--slice=background.slice",
         "--expand-environment=no",
         f"--description={AGENT} sandbox in {CWD}",
-        "-p",
-        f"MemoryMax={caps.ram}",
-        "-p",
-        f"MemorySwapMax={caps.swap}",
-        "-p",
-        "OOMPolicy=continue",
+        f"--property=MemoryMax={caps.ram}",
+        f"--property=MemorySwapMax={caps.swap}",
+        "--property=OOMPolicy=continue",
         "--",
         *bwrap_args,
     ]

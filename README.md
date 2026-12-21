@@ -44,7 +44,7 @@ The sandbox and microVM scripts were preceded by experiments with different cont
 - Gives the agent its own network through [pasta](https://passt.top/): outgoing connections are allowed except to the host's loopback, where only DNS and the optional [`agent-proxy`](#agent-proxy) are reachable, and the ports the agent listens on in 18000-18099 are reachable from the host's loopback
 - Sends the agent's HTTP and HTTPS traffic through `agent-proxy` when it runs, else through the host's proxy (`http_proxy`, `https_proxy` and `no_proxy`), trusting the CA bundle the host's `SSL_CERT_FILE` names
 - Exposes `/dev/kvm` and the host CPU topology
-- Caps the sandbox's RAM and swap usage, in a transient systemd scope
+- Caps the sandbox's RAM and swap usage, in a transient systemd scope in the low-priority `background.slice`
 - Injects a prompt describing the sandbox, appended to the global instructions
 - Auth profiles switching an agent to another account: `SANDBOX_AGENT_<AGENT>_AUTH=<profile>`
 - Quality of life: [Jujutsu](https://jj-vcs.github.io/jj/) support, secondary workspaces included, [XDG](https://specifications.freedesktop.org/basedir/latest/) agent directories, hax and Pi available as subagents, wrong launch directory detection, etc.

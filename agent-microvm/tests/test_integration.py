@@ -40,6 +40,8 @@ GITHUB_HOSTED_RUNNER = os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
 # (downloads, rootfs assembly, squashfs); later per-command boots reuse them.
 BUILD_TIMEOUT_SECONDS = 300.0
 GUEST_RUN_TIMEOUT_SECONDS = 10.0
+# leaves time for a slow package download
+PACKAGE_INSTALL_RUN_TIMEOUT_SECONDS = 20.0
 PEER_WAIT_TIMEOUT_SECONDS = 30.0
 PEER_WAIT_INTERVAL_SECONDS = 0.2
 DROPBEAR_START_DELAY_SECONDS = 2
@@ -57,6 +59,8 @@ APK_INDEX_REQUEST = (
 )
 # bound on a guest apk update, ending it before the launcher's timeout when it bypasses the proxy
 APK_UPDATE_TIMEOUT_SECONDS = 5
+# size of a full set of public CA certificates
+CA_BUNDLE_MIN_BYTES = 256 * 1024
 ESTABLISHED = b"HTTP/1.1 200 Connection established\r\n\r\n"
 UNAVAILABLE = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 
@@ -190,8 +194,10 @@ def parse_cpu_range_list(spec: str) -> set[int]:
 def peer_wait_script(marker_path: Path, target_path: Path) -> str:
     """Return a shell script announcing a marker file then awaiting the peer's."""
     wait = (
-        f"until [ -f {shlex.quote(str(target_path))} ]; "
-        f"do sleep {PEER_WAIT_INTERVAL_SECONDS}; done"
+        f"until [ -f {shlex.quote(str(target_path))} ]\n"
+        "do\n"
+        f"    sleep {PEER_WAIT_INTERVAL_SECONDS}\n"
+        "done"
     )
     return (
         f"echo ready > {shlex.quote(str(marker_path))}\n"
@@ -208,7 +214,9 @@ def run_true_with_dropbear_shim(
     with (
         tempfile.TemporaryDirectory() as cache_dir,
         tempfile.TemporaryDirectory() as overlay_dir,
-        unittest.mock.patch.dict(os.environ, {"XDG_CACHE_HOME": cache_dir}),
+        unittest.mock.patch.dict(
+            os.environ, {"XDG_CACHE_HOME": cache_dir, "XDG_RUNTIME_DIR": cache_dir}
+        ),
     ):
         target = agent_microvm.default_artifacts()
         target.kernel_path.parent.mkdir(parents=True)
@@ -266,14 +274,6 @@ def vm_processes(launcher_pid: int) -> dict[int, str]:
         children = [pid for pid, entry in processes.items() if entry.ppid == parent_pid]
         vm_pids.update(children)
         pending.extend(children)
-    [ssh_argv] = [
-        processes[pid].argv for pid in vm_pids if processes[pid].argv[:1] == ("ssh",)
-    ]
-    ssh_host_port = ssh_argv[ssh_argv.index("-p") + 1]
-    forward = f"127.0.0.1/{ssh_host_port}:{agent_microvm.GUEST_SSH_TCP_PORT}"
-    # passt detaches from QEMU, so only its SSH forward ties it to this VM.
-    [passt_pid] = [pid for pid, entry in processes.items() if forward in entry.argv]
-    vm_pids.add(passt_pid)
     return {pid: Path(processes[pid].argv[0]).name for pid in vm_pids}
 
 
@@ -305,12 +305,20 @@ class MicrovmIntegrationTests(unittest.TestCase):
             raise RuntimeError(f"Warm-up boot failed: {result.stderr}")
 
     def test_boots_and_reports_alpine_version(self) -> None:
-        """Boot the guest and read its Alpine release, matching the pinned branch."""
-        result = run_guest(("cat", "/etc/alpine-release"))
+        """Boot the guest and read its Alpine release, matching the pinned branch, with the debug and boot trace reports on stderr."""
+        result = run_guest(
+            ("cat", "/etc/alpine-release"),
+            env=os.environ
+            | {"SANDBOX_AGENT_DEBUG": "1", agent_microvm.BOOT_TRACE_ENV_VAR: "1"},
+        )
 
         self.assertEqual(result.returncode, 0)
         release = agent_microvm.ALPINE_BRANCH.removeprefix("v")
         self.assertTrue(result.stdout.strip().startswith(f"{release}."))
+        self.assertIn(agent_microvm.GUEST_READY_MARKER, result.stderr)
+        self.assertIn(agent_microvm.HOST_TRACE_BACKENDS_LAUNCHED, result.stderr)
+        self.assertIn(agent_microvm.HOST_TRACE_BACKENDS_READY, result.stderr)
+        self.assertIn("guest:workspace-ready", result.stderr)
 
     def test_exit_code_propagates(self) -> None:
         """Propagate the guest command's exit status back to the launcher."""
@@ -333,11 +341,12 @@ class MicrovmIntegrationTests(unittest.TestCase):
         topology the check holds vacuously with one thread per core.
         """
         script = (
-            "for d in /sys/devices/system/cpu/cpu[0-9]*; do "
-            "name=${d##*/}; "
-            'printf "%s:%s\\n" "${name#cpu}" '
-            '"$(cat "$d/topology/thread_siblings_list")"; '
-            "done"
+            "for d in /sys/devices/system/cpu/cpu[0-9]*\n"
+            "do\n"
+            "    name=${d##*/}\n"
+            '    printf "%s:%s\\n" "${name#cpu}" '
+            '"$(cat "$d/topology/thread_siblings_list")"\n'
+            "done\n"
         )
         result = run_guest(("sh", "-c", script))
 
@@ -398,7 +407,9 @@ class MicrovmIntegrationTests(unittest.TestCase):
     def test_apk_add_installs_and_runs_package(self) -> None:
         """Install a package at runtime with apk and run its binary."""
         script = f"sudo apk add --no-progress {APK_TEST_PACKAGE} >/dev/null && {APK_TEST_PACKAGE} hello"
-        result = run_guest(("sh", "-c", script))
+        result = run_guest(
+            ("sh", "-c", script), timeout=PACKAGE_INSTALL_RUN_TIMEOUT_SECONDS
+        )
 
         self.assertEqual(result.returncode, 0)
         self.assertTrue(result.stdout.strip())
@@ -414,12 +425,17 @@ class MicrovmIntegrationTests(unittest.TestCase):
             tempfile.TemporaryDirectory() as work_dir,
             intercepting_proxy(Path(work_dir)) as (proxy, certificate),
         ):
+            pem = certificate.read_text(encoding="utf-8")
+            bundle = Path(work_dir) / "bundle.crt"
+            bundle.write_text(
+                pem * (CA_BUNDLE_MIN_BYTES // len(pem) + 1), encoding="utf-8"
+            )
             run_guest(
                 ("timeout", str(APK_UPDATE_TIMEOUT_SECONDS), "sudo", "apk", "update"),
                 env=environment
                 | {
                     "HTTPS_PROXY": f"http://127.0.0.1:{proxy.server_address[1]}",
-                    "SSL_CERT_FILE": str(certificate),
+                    "SSL_CERT_FILE": str(bundle),
                 },
             )
 
@@ -433,7 +449,9 @@ class MicrovmIntegrationTests(unittest.TestCase):
             f"{bwrap}; echo user $?\n"
             f"sudo {bwrap}; echo root $?\n"
         )
-        result = run_guest(("sh", "-c", script))
+        result = run_guest(
+            ("sh", "-c", script), timeout=PACKAGE_INSTALL_RUN_TIMEOUT_SECONDS
+        )
 
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stdout.splitlines(), ["user 0", "root 0"])
@@ -465,14 +483,22 @@ class MicrovmIntegrationTests(unittest.TestCase):
             ]
 
         with (
+            tempfile.TemporaryDirectory() as runtime_dir,
+            unittest.mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": runtime_dir}),
             unittest.mock.patch.object(
                 agent_microvm, "qemu_virtiofs_args", mistagged_virtiofs_args
             ),
-            self.assertRaisesRegex(
-                RuntimeError, "^Mounting the workspace share failed: "
-            ),
         ):
-            agent_microvm.run_microvm(("true",))
+            with self.assertRaisesRegex(
+                RuntimeError, "^Mounting the workspace share failed: "
+            ) as raised:
+                agent_microvm.run_microvm(("true",))
+
+            [log_path] = Path(runtime_dir).resolve().glob("*.log")
+            self.assertEqual(
+                raised.exception.__notes__, [f"Guest console log: {log_path}"]
+            )
+            self.assertIn(str(raised.exception), log_path.read_text(encoding="utf-8"))
 
     def test_connects_once_late_dropbear_listens(self) -> None:
         """Run the session when dropbear binds its port well after the guest boots."""
@@ -512,16 +538,27 @@ class MicrovmIntegrationTests(unittest.TestCase):
             with self.subTest(stderr=outcome.stderr):
                 self.assertEqual(outcome.returncode, 0)
 
-    def signal_ready_launcher(
-        self, signum: signal.Signals, *, suspend_qemu: bool = False
-    ) -> dict[int, str]:
-        """Boot a VM idling in a guest command, optionally suspend QEMU, send signum to the launcher, and return the VM processes."""
-        with subprocess.Popen(
-            [sys.executable, str(SCRIPT_PATH), "sh", "-c", "printf x; exec sleep 600"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-        ) as launcher:
+    @contextlib.contextmanager
+    def ready_launcher(
+        self,
+    ) -> Generator[tuple[subprocess.Popen[bytes], dict[int, str], Path]]:
+        """Boot a VM idling in a guest command, yielding its launcher, VM processes and runtime directory, and kill them on exit."""
+        with (
+            tempfile.TemporaryDirectory() as runtime_dir,
+            subprocess.Popen(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    "sh",
+                    "-c",
+                    "printf x; exec sleep 600",
+                ],
+                env=os.environ | {"XDG_RUNTIME_DIR": runtime_dir},
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            ) as launcher,
+        ):
             try:
                 assert launcher.stdout is not None
                 readable, _, _ = select.select(
@@ -532,24 +569,48 @@ class MicrovmIntegrationTests(unittest.TestCase):
                 self.assertEqual(launcher.stdout.read(1), b"x")
                 vm_pids = vm_processes(launcher.pid)
                 self.addCleanup(kill_processes, vm_pids)
-                if suspend_qemu:
-                    [qemu_pid] = [
-                        pid
-                        for pid, name in vm_pids.items()
-                        if name == "qemu-system-x86_64"
-                    ]
-                    os.kill(qemu_pid, signal.SIGSTOP)
-                launcher.send_signal(signum)
-                launcher.wait(timeout=VM_EXIT_TIMEOUT_SECONDS)
+                yield launcher, vm_pids, Path(runtime_dir).resolve()
             finally:
                 launcher.kill()
-        return vm_pids
+
+    def test_backend_death_stops_session(self) -> None:
+        """Stop the VM with an error naming the dead backend and the console log."""
+        for backend in ("passt", "virtiofsd"):
+            with (
+                self.subTest(backend=backend),
+                self.ready_launcher() as (launcher, vm_pids, runtime_path),
+            ):
+                os.kill(
+                    next(pid for pid, name in vm_pids.items() if name == backend),
+                    signal.SIGKILL,
+                )
+                _, stderr = launcher.communicate(timeout=VM_EXIT_TIMEOUT_SECONDS)
+
+                self.assertEqual(launcher.returncode, 1)
+                self.assertRegex(
+                    stderr.decode(),
+                    rf"RuntimeError: .*{backend} exited with status -?\d+ during the session\n",
+                )
+                [log_path] = runtime_path.glob("*.log")
+                self.assertIn(f"Guest console log: {log_path}\n", stderr.decode())
+                self.assertEqual(
+                    surviving_processes(vm_pids, VM_EXIT_TIMEOUT_SECONDS), {}
+                )
+
+    def test_guest_poweroff_ends_session_without_launcher_error(self) -> None:
+        """End with the ssh client's status, and no launcher error, when the guest powers off."""
+        result = run_guest(("sudo", "poweroff", "-f"))
+
+        self.assertEqual(result.returncode, 255)
+        self.assertNotIn("Traceback", result.stderr)
 
     def test_signaled_launcher_stops_vm(self) -> None:
         """Stop every VM process once the launcher dies from a signal, uncatchable ones included."""
         for signum in LAUNCHER_STOP_SIGNALS:
             with self.subTest(signal=signum.name):
-                vm_pids = self.signal_ready_launcher(signum)
+                with self.ready_launcher() as (launcher, vm_pids, _):
+                    launcher.send_signal(signum)
+                    launcher.communicate(timeout=VM_EXIT_TIMEOUT_SECONDS)
 
                 self.assertEqual(
                     surviving_processes(vm_pids, VM_EXIT_TIMEOUT_SECONDS), {}
@@ -557,7 +618,13 @@ class MicrovmIntegrationTests(unittest.TestCase):
 
     def test_killed_launcher_stops_suspended_qemu(self) -> None:
         """Stop every VM process once the launcher is killed while QEMU is suspended."""
-        vm_pids = self.signal_ready_launcher(signal.SIGKILL, suspend_qemu=True)
+        with self.ready_launcher() as (launcher, vm_pids, _):
+            [qemu_pid] = [
+                pid for pid, name in vm_pids.items() if name == "qemu-system-x86_64"
+            ]
+            os.kill(qemu_pid, signal.SIGSTOP)
+            launcher.kill()
+            launcher.wait(timeout=VM_EXIT_TIMEOUT_SECONDS)
 
         self.assertEqual(surviving_processes(vm_pids, VM_EXIT_TIMEOUT_SECONDS), {})
 

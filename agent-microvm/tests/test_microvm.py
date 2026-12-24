@@ -38,6 +38,8 @@ PASST_PATH = Path("/usr/bin/passt")
 WORKSPACE_PATH = Path("/home/user/project")
 RUNTIME_DIR = Path(os.environ["XDG_RUNTIME_DIR"]) / SCRIPT_PATH.name
 WORKSPACE_SOCKET_PATH = RUNTIME_DIR / "workspace.sock"
+PASST_SOCKET_PATH = RUNTIME_DIR / "passt.sock"
+PASST_PID_PATH = RUNTIME_DIR / "passt.pid"
 CONSOLE_LOG_PATH = RUNTIME_DIR / "console.log"
 SSH_PRIVATE_KEY_PATH = RUNTIME_DIR / "id_ed25519"
 SSH_HOST_PORT = 49152
@@ -100,7 +102,6 @@ def workspace_share(*, readonly: bool = False) -> agent_microvm.VirtiofsShare:
 def sample_microvm_config(
     public_key: str = PUBLIC_KEY,
     dns_forward_target: str | None = DNS_FORWARD_TARGET,
-    ca_bundle_path: Path | None = None,
 ) -> agent_microvm.MicrovmConfig:
     """Build a microvm configuration for command-builder tests."""
     return agent_microvm.MicrovmConfig(
@@ -108,8 +109,9 @@ def sample_microvm_config(
         initramfs_path=INITRAMFS_PATH,
         usr_squashfs_path=USR_SQUASHFS_PATH,
         passt_path=PASST_PATH,
+        passt_socket_path=PASST_SOCKET_PATH,
+        passt_pid_path=PASST_PID_PATH,
         dns_forward_target=dns_forward_target,
-        ca_bundle_path=ca_bundle_path,
         memory_mib=MEMORY_MIB,
         cpu_topology=CPU_TOPOLOGY,
         shares=(workspace_share(),),
@@ -165,66 +167,87 @@ class MicrovmCommandTests(unittest.TestCase):
         )
         self.assertNotIn("stdio", command)
 
-    def test_qemu_command_forwards_host_port_to_guest_sshd(self) -> None:
-        """Forward the host SSH port to the guest sshd through the passt netdev."""
+    def test_qemu_command_connects_network_to_passt_socket(self) -> None:
+        """Connect the guest's network device to the socket of a passt QEMU does not start."""
         command = agent_microvm.build_qemu_command(sample_microvm_config())
-        forward = f"127.0.0.1/{SSH_HOST_PORT}:{agent_microvm.GUEST_SSH_TCP_PORT}"
         netdev = command[command.index("-netdev") + 1]
 
-        self.assertTrue(
-            netdev.startswith(
-                f"passt,id=net0,path={PASST_PATH},quiet=on,tcp-ports={forward}"
-            )
-        )
+        self.assertTrue(netdev.startswith("stream,id=net0,server=off,"))
+        self.assertIn(f"addr.type=unix,addr.path={PASST_SOCKET_PATH}", netdev)
         self.assertFalse(any("virtio-serial" in part for part in command))
 
-    def test_qemu_command_forwards_guest_dns_to_host_resolver(self) -> None:
+    def test_builds_passt_command(self) -> None:
+        """Build a foreground passt command serving one client, with the guest sshd and the host loopback reachable."""
+        command = agent_microvm.build_passt_command(sample_microvm_config())
+
+        self.assertEqual(command[0], str(PASST_PATH))
+        self.assertIn("--foreground", command)
+        self.assertIn("--one-off", command)
+        self.assertEqual(command[command.index("--socket") + 1], str(PASST_SOCKET_PATH))
+        self.assertEqual(command[command.index("--pid") + 1], str(PASST_PID_PATH))
+        self.assertEqual(
+            command[command.index("--tcp-ports") + 1],
+            f"127.0.0.1/{SSH_HOST_PORT}:{agent_microvm.GUEST_SSH_TCP_PORT}",
+        )
+        self.assertEqual(
+            command[command.index("--map-host-loopback") + 1],
+            agent_microvm.GUEST_HOST_LOOPBACK_ADDR,
+        )
+
+    def test_passt_command_forwards_guest_dns_to_host_resolver(self) -> None:
         """Advertise the sentinel resolver and forward it to the host nameserver."""
-        command = agent_microvm.build_qemu_command(
+        command = agent_microvm.build_passt_command(
             sample_microvm_config(dns_forward_target="10.0.0.53")
         )
-        netdev = command[command.index("-netdev") + 1]
 
-        self.assertIn(f"dns={agent_microvm.GUEST_DNS_FORWARD_ADDR}", netdev)
-        self.assertIn(f"dns-forward={agent_microvm.GUEST_DNS_FORWARD_ADDR}", netdev)
-        self.assertIn("dns-host=10.0.0.53", netdev)
+        sentinel = agent_microvm.GUEST_DNS_FORWARD_ADDR
+        self.assertEqual(command[command.index("--dns") + 1], sentinel)
+        self.assertEqual(command[command.index("--dns-forward") + 1], sentinel)
+        self.assertEqual(command[command.index("--dns-host") + 1], "10.0.0.53")
 
-    def test_qemu_command_falls_back_to_public_dns_without_host_resolver(self) -> None:
+    def test_passt_command_falls_back_to_public_dns_without_host_resolver(self) -> None:
         """Advertise a public resolver when the host exposes no nameserver."""
-        command = agent_microvm.build_qemu_command(
+        command = agent_microvm.build_passt_command(
             sample_microvm_config(dns_forward_target=None)
-        )
-        netdev = command[command.index("-netdev") + 1]
-
-        self.assertIn(f"dns={agent_microvm.GUEST_DNS_FALLBACK}", netdev)
-        self.assertNotIn("dns-forward=", netdev)
-        self.assertNotIn("dns-host=", netdev)
-
-    def test_qemu_command_maps_host_loopback_for_guest(self) -> None:
-        """Redirect the guest's connections to the host loopback address to the host's loopback."""
-        command = agent_microvm.build_qemu_command(sample_microvm_config())
-        netdev = command[command.index("-netdev") + 1]
-
-        self.assertIn(
-            f"map-host-loopback={agent_microvm.GUEST_HOST_LOOPBACK_ADDR}", netdev
-        )
-
-    def test_qemu_command_passes_ca_bundle_through_fw_cfg(self) -> None:
-        """Hand the host's CA bundle to the guest as a firmware configuration file."""
-        command = agent_microvm.build_qemu_command(
-            sample_microvm_config(ca_bundle_path=CA_BUNDLE_PATH)
         )
 
         self.assertEqual(
-            command[command.index("-fw_cfg") + 1],
-            f"name={agent_microvm.CA_BUNDLE_FW_CFG_NAME},file={CA_BUNDLE_PATH}",
+            command[command.index("--dns") + 1], agent_microvm.GUEST_DNS_FALLBACK
         )
+        self.assertNotIn("--dns-forward", command)
+        self.assertNotIn("--dns-host", command)
 
-    def test_qemu_command_omits_fw_cfg_without_ca_bundle(self) -> None:
-        """Pass no firmware configuration file when the host sets no CA bundle."""
-        command = agent_microvm.build_qemu_command(sample_microvm_config())
-
-        self.assertNotIn("-fw_cfg", command)
+    def test_ca_share_holds_only_the_host_ca_bundle(self) -> None:
+        """Share a read-only copy of the host's CA bundle, or an empty directory when it sets none."""
+        with tempfile.TemporaryDirectory() as directory:
+            bundle_path = Path(directory) / "host-bundle.pem"
+            bundle_path.write_text("certificates", encoding="utf-8")
+            for environment, files in (
+                ({}, {}),
+                (
+                    {"SSL_CERT_FILE": str(bundle_path)},
+                    {agent_microvm.GUEST_CA_BUNDLE_PATH.name: "certificates"},
+                ),
+            ):
+                with (
+                    self.subTest(environment=environment),
+                    unittest.mock.patch.dict(
+                        os.environ,
+                        {"XDG_RUNTIME_DIR": directory, **environment},
+                        clear=True,
+                    ),
+                ):
+                    share = agent_microvm.create_ca_share(
+                        agent_microvm.create_runtime_paths()
+                    )
+                    self.assertTrue(share.readonly)
+                    self.assertEqual(
+                        {
+                            path.name: path.read_text(encoding="utf-8")
+                            for path in share.source.iterdir()
+                        },
+                        files,
+                    )
 
     def test_qemu_command_embeds_ssh_public_key_in_kernel_cmdline(self) -> None:
         """Embed the SSH public key in the kernel cmdline as a space-free base64 value."""
@@ -964,6 +987,9 @@ class MicrovmCommandTests(unittest.TestCase):
                 return 0
 
             with (
+                unittest.mock.patch.dict(
+                    os.environ, {"XDG_RUNTIME_DIR": temporary_directory}, clear=True
+                ),
                 unittest.mock.patch.object(
                     agent_microvm, "default_artifacts", return_value=artifacts
                 ),
@@ -997,30 +1023,26 @@ class MicrovmCommandTests(unittest.TestCase):
             script,
         )
 
-    def test_guest_init_mounts_workspace_at_fixed_path(self) -> None:
-        """Generate guest init that mounts the workspace share at the fixed guest path."""
+    def test_guest_init_mounts_shares_at_fixed_paths(self) -> None:
+        """Generate guest init that creates each share's mountpoint and mounts it there."""
         script = agent_microvm.guest_init_script()
 
-        self.assertIn("mount_share workspace /home/user/workspace\n", script)
+        self.assertIn('mkdir -p "$2"\n', script)
+        for tag, mountpoint in (
+            ("workspace", "/home/user/workspace"),
+            ("exchange", agent_microvm.EXCHANGE_MOUNTPOINT),
+            (agent_microvm.CA_SHARE_TAG, agent_microvm.CA_MOUNTPOINT),
+        ):
+            with self.subTest(tag=tag):
+                self.assertIn(f"mount_share {tag} {mountpoint}\n", script)
 
-    def test_guest_init_mounts_exchange_at_fixed_path(self) -> None:
-        """Generate guest init that mounts the exchange share at the fixed guest path."""
+    def test_guest_init_trusts_host_ca_bundle(self) -> None:
+        """Generate guest init that trusts the bundle the CA share holds, if any, in login shells."""
         script = agent_microvm.guest_init_script()
-        mountpoint = agent_microvm.EXCHANGE_MOUNTPOINT
-
-        self.assertIn(f"mkdir -p {mountpoint}", script)
-        self.assertIn(f"mount_share exchange {mountpoint}\n", script)
-
-    def test_guest_init_installs_host_ca_bundle(self) -> None:
-        """Generate guest init that copies the CA bundle the host hands over, readable by the user, and trusts it in login shells once copied."""
-        script = agent_microvm.guest_init_script()
-        handed_over = f"/sys/firmware/qemu_fw_cfg/by_name/{agent_microvm.CA_BUNDLE_FW_CFG_NAME}/raw"
         bundle = agent_microvm.GUEST_CA_BUNDLE_PATH
 
-        self.assertIn("modprobe qemu_fw_cfg", script)
         self.assertIn(
-            f"ca_bundle={handed_over}\n"
-            f"if [ -r $ca_bundle ] && cat $ca_bundle > {bundle}; then\n"
+            f"if [ -f {bundle} ]\nthen\n"
             f"    echo 'export SSL_CERT_FILE={bundle}' > /etc/profile.d/host-ca-bundle.sh\n"
             "fi\n",
             script,
@@ -1102,7 +1124,7 @@ class MicrovmCommandTests(unittest.TestCase):
             "dropbear -F -E -s -r /etc/dropbear/ed25519_host_key"
         )
         listen_wait_index = script.index(
-            f'until ss -Hltn "sport = :{agent_microvm.GUEST_SSH_TCP_PORT}" | grep -q .; do'
+            f'until ss -Hltn "sport = :{agent_microvm.GUEST_SSH_TCP_PORT}" | grep -q .\ndo\n'
         )
         marker_index = script.index(f'echo "{agent_microvm.GUEST_READY_MARKER}"')
 
@@ -1114,7 +1136,7 @@ class MicrovmCommandTests(unittest.TestCase):
         script = agent_microvm.guest_init_script()
 
         self.assertIn(
-            '    if ! kill -0 "$dropbear_pid" 2>/dev/null; then\n'
+            '    if ! kill -0 "$dropbear_pid" 2>/dev/null\n    then\n'
             f'        echo "{agent_microvm.GUEST_FATAL_PREFIX}Dropbear exited before listening"\n'
             "        poweroff -f\n",
             script,
@@ -1228,7 +1250,7 @@ class MicrovmCommandTests(unittest.TestCase):
                 encoding="utf-8",
             )
             trace = agent_microvm.BootTrace()
-            trace.host_events.append(("host:virtiofsd-ready", 0.05))
+            trace.host_events.append(("host:backends-ready", 0.05))
             trace.host_events.append((agent_microvm.HOST_TRACE_QEMU_LAUNCHED, 0.10))
             trace.qemu_offset = 0.10
 
@@ -1244,7 +1266,7 @@ class MicrovmCommandTests(unittest.TestCase):
             self.assertEqual(
                 labels,
                 [
-                    "host:virtiofsd-ready",
+                    "host:backends-ready",
                     agent_microvm.HOST_TRACE_QEMU_LAUNCHED,
                     "guest:workspace-ready",
                 ],
@@ -1354,6 +1376,7 @@ class MicrovmCommandTests(unittest.TestCase):
             ):
                 agent_microvm.wait_for_guest_ready(
                     unittest.mock.Mock(**{"poll.return_value": exit_status}),
+                    {},
                     console_log_path,
                 )
 
@@ -1395,7 +1418,7 @@ class MicrovmCommandTests(unittest.TestCase):
 
             qemu_process = unittest.mock.Mock(**{"poll.side_effect": poll})
             with self.assertRaises(RuntimeError) as raised:
-                agent_microvm.wait_for_guest_ready(qemu_process, console_log_path)
+                agent_microvm.wait_for_guest_ready(qemu_process, {}, console_log_path)
 
         self.assertEqual(
             str(raised.exception), "Mounting the workspace share failed: No such device"
@@ -1406,6 +1429,159 @@ class MicrovmCommandTests(unittest.TestCase):
         self.assert_guest_ready_raises(
             BOOT_CONSOLE_LINE, 0, "QEMU exited before the guest became ready"
         )
+
+    def start_process(self, script: str) -> subprocess.Popen[bytes]:
+        """Start a shell script, killed at the end of the test."""
+        process = subprocess.Popen(
+            ("sh", "-c", script),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        return process
+
+    def test_wait_for_backends_waits_for_every_backend(self) -> None:
+        """Keep waiting while the PID file passt created is still empty, or a share socket is missing."""
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            unittest.mock.patch.object(
+                agent_microvm, "BACKEND_READY_TIMEOUT_SECONDS", 0.1
+            ),
+        ):
+            pid_path = Path(directory) / "passt.pid"
+            pid_path.touch()
+            with self.assertRaises(TimeoutError):
+                agent_microvm.wait_for_backends({}, (), pid_path)
+
+            pid_path.write_text("1\n", encoding="utf-8")
+            sockets = [Path(directory) / name for name in ("workspace.sock", "ca.sock")]
+            sockets[0].touch()
+            with self.assertRaises(TimeoutError):
+                agent_microvm.wait_for_backends({}, sockets, pid_path)
+
+            sockets[1].touch()
+            agent_microvm.wait_for_backends({}, sockets, pid_path)
+
+    def test_wait_for_backends_reports_early_exit(self) -> None:
+        """Raise when a backend exits before QEMU starts, even with status 0."""
+        with self.assertRaisesRegex(
+            RuntimeError, "^passt exited with status 0 before QEMU started$"
+        ):
+            agent_microvm.wait_for_backends(
+                {"passt": self.start_process("exit 0")}, (), Path("/missing")
+            )
+
+    def test_wait_for_guest_ready_reports_backend_exit(self) -> None:
+        """Raise without waiting for the boot timeout when a backend exits under a running QEMU."""
+        backend = self.start_process("exit 3")
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            unittest.mock.patch.object(
+                agent_microvm, "DEFAULT_SHUTDOWN_TIMEOUT_SECONDS", 0.1
+            ),
+        ):
+            console_log_path = Path(directory) / "console.log"
+            console_log_path.write_text(BOOT_CONSOLE_LINE, encoding="utf-8")
+            with self.assertRaises(RuntimeError) as raised:
+                agent_microvm.wait_for_guest_ready(
+                    self.start_process("exec sleep 60"),
+                    {"passt": backend},
+                    console_log_path,
+                )
+
+        self.assertEqual(
+            str(raised.exception),
+            "passt exited with status 3 before the guest became ready",
+        )
+
+    def test_ssh_session_raises_when_backend_exits(self) -> None:
+        """Stop the ssh client and raise when a backend exits under a running QEMU, even if ssh loses its connection first."""
+
+        def outlive_backend(
+            backend: subprocess.Popen[bytes], *, timeout: float
+        ) -> None:
+            """Time out as a running QEMU does, the backend exiting in the meantime."""
+            backend.kill()
+            backend.wait()
+            raise subprocess.TimeoutExpired("qemu", timeout)
+
+        for ssh_script, backend_script, status in (
+            ("exec sleep 60", "exit 3", 3),
+            ("exit 255", "exec sleep 60", -signal.SIGKILL),
+        ):
+            started_at = time.monotonic()
+            backend = self.start_process(backend_script)
+            qemu = unittest.mock.Mock()
+            qemu.wait.side_effect = functools.partial(outlive_backend, backend)
+            with self.subTest(ssh_script=ssh_script):
+                with self.assertRaises(RuntimeError) as raised:
+                    agent_microvm.run_ssh_session(
+                        ("sh", "-c", ssh_script),
+                        qemu,
+                        {
+                            "passt": self.start_process("exec sleep 60"),
+                            "workspace virtiofsd": backend,
+                        },
+                    )
+
+                self.assertEqual(
+                    str(raised.exception),
+                    f"workspace virtiofsd exited with status {status} during the session",
+                )
+                self.assertLess(time.monotonic() - started_at, 30)
+
+    def test_ssh_session_returns_status_when_backends_follow_qemu(self) -> None:
+        """Return the ssh status when the backends exit because QEMU does, as on a guest poweroff."""
+        status = agent_microvm.run_ssh_session(
+            ("sh", "-c", "sleep 0.5; exit 255"),
+            self.start_process("sleep 0.2"),
+            {"passt": self.start_process("exit 0")},
+        )
+
+        self.assertEqual(status, 255)
+
+    def test_ssh_session_returns_status_with_live_backends(self) -> None:
+        """Return the ssh status when the session ends first."""
+        status = agent_microvm.run_ssh_session(
+            ("sh", "-c", "exit 7"),
+            self.start_process("exec sleep 60"),
+            {"passt": self.start_process("exec sleep 60")},
+        )
+
+        self.assertEqual(status, 7)
+
+    def test_console_log_is_kept_and_named_on_error(self) -> None:
+        """Keep the console log when the session fails, naming it in the error."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "session.log"
+            with (
+                self.assertRaises(RuntimeError) as raised,
+                agent_microvm.open_console_log(path) as console_log,
+            ):
+                console_log.write(b"last words")
+                raise RuntimeError("Boot failed")
+
+            self.assertEqual(path.read_bytes(), b"last words")
+            self.assertEqual(raised.exception.__notes__, [f"Guest console log: {path}"])
+
+    def test_console_log_is_deleted_without_error(self) -> None:
+        """Delete the console log when the session ends normally or is interrupted."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "session.log"
+            with agent_microvm.open_console_log(path):
+                self.assertTrue(path.exists())
+            self.assertFalse(path.exists())
+
+            for interruption in (KeyboardInterrupt, SystemExit):
+                with (
+                    self.subTest(interruption=interruption.__name__),
+                    self.assertRaises(interruption),
+                    agent_microvm.open_console_log(path),
+                ):
+                    raise interruption
+                self.assertFalse(path.exists())
 
     def test_pin_vcpus_binds_each_thread_to_its_host_cpu(self) -> None:
         """Bind each guest vCPU thread to the host CPU named at its pin-map index."""
@@ -1551,7 +1727,14 @@ class MicrovmCommandTests(unittest.TestCase):
             )
 
             with (
-                unittest.mock.patch.dict(os.environ, {"SANDBOX_AGENT_DEBUG": "1"}),
+                unittest.mock.patch.dict(
+                    os.environ,
+                    {
+                        "SANDBOX_AGENT_DEBUG": "1",
+                        "XDG_RUNTIME_DIR": temporary_directory,
+                    },
+                    clear=True,
+                ),
                 unittest.mock.patch.object(
                     agent_microvm, "default_artifacts", return_value=artifacts
                 ),

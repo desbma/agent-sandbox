@@ -35,7 +35,8 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     import types
-    from collections.abc import Callable, Generator, Sequence
+    from collections.abc import Callable, Generator, Mapping, Sequence
+    from typing import BinaryIO
 
 SCRIPT_NAME = Path(__file__).resolve().name
 LOGGER = logging.getLogger(SCRIPT_NAME)
@@ -126,6 +127,9 @@ WORKSPACE_MOUNTPOINT = GUEST_USER_HOME / "workspace"
 EXCHANGE_SHARE_TAG = "exchange"
 EXCHANGE_DIR_NAME = "agent-microvm-exchange"
 EXCHANGE_MOUNTPOINT = Path("/run") / EXCHANGE_DIR_NAME
+CA_SHARE_TAG = "host-ca"
+CA_MOUNTPOINT = Path("/run") / CA_SHARE_TAG
+GUEST_CA_BUNDLE_PATH = CA_MOUNTPOINT / "ca-bundle.crt"
 HELP_FLAGS = ("-h", "--help")
 GUEST_USR_LOWER_MOUNTPOINT = Path("/mnt/usr-lower")
 GUEST_USR_OVERLAY_UPPER = Path("/run/usr-overlay/upper")
@@ -147,29 +151,28 @@ GUEST_HOST_LOOPBACK_ADDR = "192.0.2.10"
 PROXY_URL_VARIABLES = ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY")
 NO_PROXY_VARIABLES = ("no_proxy", "NO_PROXY")
 CA_BUNDLE_VARIABLE = "SSL_CERT_FILE"
-# QEMU firmware configuration file carrying the host's CA bundle into the guest.
-CA_BUNDLE_FW_CFG_NAME = "opt/agent-microvm/ca-bundle"
-GUEST_CA_BUNDLE_PATH = Path("/etc/ssl/host-ca-bundle.crt")
 VIRTIOFS_NAMESPACE_ID = 0
 # virtiofsd ships outside PATH: /usr/lib on Arch, /usr/libexec and /usr/lib/qemu on Debian.
 VIRTIOFSD_SEARCH_DIRS = ("/usr/lib", "/usr/libexec", "/usr/lib/qemu")
 BYTES_PER_MIB = 1024 * 1024
 POLL_SECONDS = 0.05
-VIRTIOFSD_SOCKET_TIMEOUT_SECONDS = 3.0
+BACKEND_READY_TIMEOUT_SECONDS = 3.0
 GUEST_READY_TIMEOUT_SECONDS = 30.0
 VCPU_DISCOVERY_TIMEOUT_SECONDS = 5.0
 DEFAULT_SHUTDOWN_TIMEOUT_SECONDS = 3.0
+# Status of an ssh client that failed or lost its connection
+SSH_FAILURE_STATUS = 255
 # Offset a shell adds to a signal number to report a death by that signal
 SIGNAL_EXIT_STATUS_BASE = 128
 PR_SET_PDEATHSIG = 1
 RUNTIME_PREFIX = f"{SCRIPT_NAME}-"
 PREPARE_LOCK_FILENAME = "prepare.lock"
 SESSION_LOCK_FILENAME = "session.lock"
-PREPARE_RECIPE_VERSION = 14
+PREPARE_RECIPE_VERSION = 16
 ROOTFS_STATE_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
 BOOT_TRACE_ENV_VAR = "AGENT_MICROVM_BOOT_TRACE"
-HOST_TRACE_VIRTIOFSD_LAUNCHED = "host:virtiofsd-launched"
-HOST_TRACE_VIRTIOFSD_READY = "host:virtiofsd-ready"
+HOST_TRACE_BACKENDS_LAUNCHED = "host:backends-launched"
+HOST_TRACE_BACKENDS_READY = "host:backends-ready"
 HOST_TRACE_QEMU_LAUNCHED = "host:qemu-launched"
 HOST_TRACE_GUEST_READY = "host:guest-ready"
 GUEST_TRACE_PREFIX = "boot-trace"
@@ -179,7 +182,7 @@ GUEST_TRACE_FIELD_COUNT = 3
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class VirtiofsShare:
-    """Describe one host directory exported to the guest with virtio-fs."""
+    """One host directory exported to the guest with virtio-fs."""
 
     tag: str
     source: Path
@@ -214,15 +217,15 @@ class CpuTopology:
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class MicrovmConfig:
-    """Describe a QEMU microvm session."""
+    """Configuration of a QEMU microvm session."""
 
     kernel_path: Path
     initramfs_path: Path
     usr_squashfs_path: Path
     passt_path: Path
+    passt_socket_path: Path
+    passt_pid_path: Path
     dns_forward_target: str | None
-    # Host CA bundle handed to the guest, None when the host sets none.
-    ca_bundle_path: Path | None
     memory_mib: int
     cpu_topology: CpuTopology
     shares: tuple[VirtiofsShare, ...]
@@ -233,7 +236,7 @@ class MicrovmConfig:
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class GuestArtifacts:
-    """Describe persistent boot artifacts prepared for the Alpine guest."""
+    """Persistent boot artifacts prepared for the Alpine guest."""
 
     kernel_path: Path
     initramfs_path: Path
@@ -257,16 +260,22 @@ class GuestArtifacts:
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class RuntimePaths:
-    """Describe transient session paths."""
+    """Host-side paths for a microVM session."""
 
     runtime_path: Path
-    workspace_socket_path: Path
-    exchange_socket_path: Path
+    passt_socket_path: Path
+    passt_pid_path: Path
+    # Outside runtime_path, to outlive it after a failure.
+    console_log_path: Path
+
+    def share_socket_path(self, tag: str) -> Path:
+        """Return the virtiofsd socket path of the share with this tag."""
+        return self.runtime_path / f"{tag}.sock"
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class SshSession:
-    """Describe how the host connects to the guest sshd."""
+    """Connection from the host to the guest sshd."""
 
     private_key_path: Path
     host_port: int
@@ -277,7 +286,7 @@ class SshSession:
 
 @dataclasses.dataclass(slots=True)
 class BootTrace:
-    """Collect host- and guest-side boot timestamps for later reporting."""
+    """Host- and guest-side boot timestamps."""
 
     started_at: float = dataclasses.field(default_factory=time.monotonic)
     host_events: list[tuple[str, float]] = dataclasses.field(default_factory=list)
@@ -555,7 +564,8 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 # pivot_root refuses the initramfs root: stack a bind mount of it over / and
 # rerun this script from there.
-if [ "$#" -eq 0 ]; then
+if [ "$#" -eq 0 ]
+then
     mount --bind / /mnt
     cd /mnt
     mount --move . /
@@ -567,7 +577,7 @@ fi
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
-busybox mkdir -p /dev/pts /dev/shm /dev/mqueue /run /tmp {GUEST_USR_LOWER_MOUNTPOINT} {WORKSPACE_MOUNTPOINT}
+busybox mkdir -p /dev/pts /dev/shm /dev/mqueue /run /tmp {GUEST_USR_LOWER_MOUNTPOINT}
 mount -t devpts devpts /dev/pts
 mount -t tmpfs -o noexec,nosuid,nodev,mode=1777 shm /dev/shm
 mount -t mqueue -o noexec,nosuid,nodev mqueue /dev/mqueue
@@ -579,7 +589,10 @@ busybox ln -s /proc/self/fd/2 /dev/stderr
 mount -t tmpfs tmpfs /run
 mount -t tmpfs tmpfs /tmp
 busybox mkdir -p {GUEST_USR_OVERLAY_UPPER} {GUEST_USR_OVERLAY_WORK}
-[ -e /dev/ptmx ] || busybox ln -s /dev/pts/ptmx /dev/ptmx
+if [ ! -e /dev/ptmx ]
+then
+    busybox ln -s /dev/pts/ptmx /dev/ptmx
+fi
 
 exec </dev/console >/dev/console 2>&1
 
@@ -600,7 +613,9 @@ mount -t overlay overlay \\
 boot_trace usr-ready
 
 mount_share() {{
-    if ! mount_error=$(mount -t virtiofs "$1" "$2" 2>&1); then
+    mkdir -p "$2"
+    if ! mount_error=$(mount -t virtiofs "$1" "$2" 2>&1)
+    then
         echo "{GUEST_FATAL_PREFIX}Mounting the $1 share failed: $mount_error"
         poweroff -f
     fi
@@ -608,8 +623,8 @@ mount_share() {{
 }}
 modprobe virtiofs || true
 mount_share {WORKSPACE_SHARE_TAG} {WORKSPACE_MOUNTPOINT}
-mkdir -p {EXCHANGE_MOUNTPOINT}
 mount_share {EXCHANGE_SHARE_TAG} {EXCHANGE_MOUNTPOINT}
+mount_share {CA_SHARE_TAG} {CA_MOUNTPOINT}
 chmod 755 {GUEST_USER_HOME}
 chown {GUEST_USER_NAME}:{GUEST_USER_NAME} {GUEST_USER_HOME}
 boot_trace workspace-ready
@@ -617,16 +632,16 @@ boot_trace workspace-ready
 # Rootless apk --usermode cannot set setuid; restore it for sudo as real root.
 chmod u+s /usr/bin/sudo
 
-# Copy the CA bundle the host hands over, if any, where the user can read it, and trust it in login shells.
-modprobe qemu_fw_cfg || true
-ca_bundle=/sys/firmware/qemu_fw_cfg/by_name/{CA_BUNDLE_FW_CFG_NAME}/raw
-if [ -r $ca_bundle ] && cat $ca_bundle > {GUEST_CA_BUNDLE_PATH}; then
+# Trust the CA bundle the host shares, if any, in login shells.
+if [ -f {GUEST_CA_BUNDLE_PATH} ]
+then
     echo 'export {CA_BUNDLE_VARIABLE}={GUEST_CA_BUNDLE_PATH}' > /etc/profile.d/host-ca-bundle.sh
 fi
 
 modprobe virtio_net || true
 ifconfig eth0 up
-if udhcpc -i eth0 -n -q -t 5 -T 1; then
+if udhcpc -i eth0 -n -q -t 5 -T 1
+then
     echo "{SCRIPT_NAME}: network up on eth0"
 else
     echo "{SCRIPT_NAME}: WARNING network setup failed on eth0"
@@ -638,7 +653,8 @@ echo '0 2147483647' > /proc/sys/net/ipv4/ping_group_range
 boot_trace network-ready
 
 pubkey_b64=""
-for arg in $(cat /proc/cmdline); do
+for arg in $(cat /proc/cmdline)
+do
     case "$arg" in
         {GUEST_PUBKEY_CMDLINE_KEY}=*)
             pubkey_b64="${{arg#{GUEST_PUBKEY_CMDLINE_KEY}=}}"
@@ -657,8 +673,10 @@ ifconfig lo 127.0.0.1 netmask 255.0.0.0 up
 dropbear -F -E -s -r /etc/dropbear/ed25519_host_key -p {GUEST_SSH_TCP_PORT} 2>/dev/console &
 dropbear_pid=$!
 boot_trace dropbear-launched
-until ss -Hltn "sport = :{GUEST_SSH_TCP_PORT}" | grep -q .; do
-    if ! kill -0 "$dropbear_pid" 2>/dev/null; then
+until ss -Hltn "sport = :{GUEST_SSH_TCP_PORT}" | grep -q .
+do
+    if ! kill -0 "$dropbear_pid" 2>/dev/null
+    then
         echo "{GUEST_FATAL_PREFIX}Dropbear exited before listening"
         poweroff -f
     fi
@@ -872,17 +890,9 @@ def build_qemu_command(config: MicrovmConfig) -> list[str]:
         "-device",
         "virtio-blk-device,drive=usr",
     ]
-    command.extend(
-        qemu_passt_args(
-            config.passt_path, config.ssh_host_port, config.dns_forward_target
-        )
-    )
+    command.extend(qemu_network_args(config.passt_socket_path))
     for share in config.shares:
         command.extend(qemu_virtiofs_args(share))
-    if config.ca_bundle_path is not None:
-        command.extend(
-            ("-fw_cfg", f"name={CA_BUNDLE_FW_CFG_NAME},file={config.ca_bundle_path}")
-        )
     return command
 
 
@@ -892,26 +902,13 @@ def qemu_kernel_cmdline(public_key: str) -> str:
     return f"console=ttyS0 {GUEST_PUBKEY_CMDLINE_KEY}={encoded_key}"
 
 
-def qemu_passt_args(
-    passt_path: Path, ssh_host_port: int, dns_forward_target: str | None
-) -> list[str]:
-    """Build QEMU arguments for the guest's passt networking."""
-    forward = f"127.0.0.1/{ssh_host_port}:{GUEST_SSH_TCP_PORT}"
-    netdev = (
-        f"passt,id=net0,path={passt_path},quiet=on,tcp-ports={forward}"
-        f",map-host-loopback={GUEST_HOST_LOOPBACK_ADDR}"
-    )
-    if dns_forward_target is None:
-        netdev += f",dns={GUEST_DNS_FALLBACK}"
-    else:
-        netdev += (
-            f",dns={GUEST_DNS_FORWARD_ADDR}"
-            f",dns-forward={GUEST_DNS_FORWARD_ADDR}"
-            f",dns-host={dns_forward_target}"
-        )
+def qemu_network_args(passt_socket_path: Path) -> list[str]:
+    """Build QEMU arguments for a network device served by an already running passt."""
+    # QEMU's own passt netdev closes a descriptor twice, which can close the guest memory file:
+    # https://lore.kernel.org/qemu-devel/20260324030439.820494-1-zhaoguohan@kylinos.cn/
     return [
         "-netdev",
-        netdev,
+        f"stream,id=net0,server=off,addr.type=unix,addr.path={passt_socket_path}",
         "-device",
         "virtio-net-device,netdev=net0",
     ]
@@ -1040,6 +1037,31 @@ def build_virtiofsd_command(
     return command
 
 
+def build_passt_command(config: MicrovmConfig) -> list[str]:
+    """Build the passt command serving the guest's network."""
+    target = config.dns_forward_target
+    resolver = GUEST_DNS_FALLBACK if target is None else GUEST_DNS_FORWARD_ADDR
+    command = [
+        str(config.passt_path),
+        "--foreground",
+        "--quiet",
+        "--one-off",
+        "--socket",
+        str(config.passt_socket_path),
+        "--pid",
+        str(config.passt_pid_path),
+        "--tcp-ports",
+        f"127.0.0.1/{config.ssh_host_port}:{GUEST_SSH_TCP_PORT}",
+        "--map-host-loopback",
+        GUEST_HOST_LOOPBACK_ADDR,
+        "--dns",
+        resolver,
+    ]
+    if target is not None:
+        command.extend(("--dns-forward", resolver, "--dns-host", target))
+    return command
+
+
 def resolve_executable(name: str) -> Path:
     """Resolve an executable from PATH, extended with virtiofsd's off-PATH dirs."""
     path = os.pathsep.join((os.environ.get("PATH", os.defpath), *VIRTIOFSD_SEARCH_DIRS))
@@ -1056,8 +1078,24 @@ def create_runtime_paths() -> RuntimePaths:
     runtime_path = Path(tempfile.mkdtemp(prefix=RUNTIME_PREFIX, dir=parent)).resolve()
     return RuntimePaths(
         runtime_path=runtime_path,
-        workspace_socket_path=runtime_path / f"{WORKSPACE_SHARE_TAG}.sock",
-        exchange_socket_path=runtime_path / f"{EXCHANGE_SHARE_TAG}.sock",
+        passt_socket_path=runtime_path / "passt.sock",
+        passt_pid_path=runtime_path / "passt.pid",
+        console_log_path=runtime_path.with_name(f"{runtime_path.name}.log"),
+    )
+
+
+def create_ca_share(runtime_paths: RuntimePaths) -> VirtiofsShare:
+    """Create the share holding a copy of the host's CA bundle, empty when the host sets none."""
+    source = runtime_paths.runtime_path / CA_SHARE_TAG
+    source.mkdir()
+    ca_bundle = os.environ.get(CA_BUNDLE_VARIABLE)
+    if ca_bundle is not None:
+        shutil.copyfile(ca_bundle, source / GUEST_CA_BUNDLE_PATH.name)
+    return VirtiofsShare(
+        tag=CA_SHARE_TAG,
+        source=source,
+        socket_path=runtime_paths.share_socket_path(CA_SHARE_TAG),
+        readonly=True,
     )
 
 
@@ -1100,7 +1138,7 @@ def build_run_microvm_config(  # noqa: PLR0913, PLR0917
     workspace_share = VirtiofsShare(
         tag=WORKSPACE_SHARE_TAG,
         source=workspace_path,
-        socket_path=runtime_paths.workspace_socket_path,
+        socket_path=runtime_paths.share_socket_path(WORKSPACE_SHARE_TAG),
         readonly=False,
     )
     exchange_source = exchange_dir()
@@ -1108,7 +1146,7 @@ def build_run_microvm_config(  # noqa: PLR0913, PLR0917
     exchange_share = VirtiofsShare(
         tag=EXCHANGE_SHARE_TAG,
         source=exchange_source,
-        socket_path=runtime_paths.exchange_socket_path,
+        socket_path=runtime_paths.share_socket_path(EXCHANGE_SHARE_TAG),
         readonly=False,
     )
     dns_forward_target = host_dns_server()
@@ -1116,20 +1154,20 @@ def build_run_microvm_config(  # noqa: PLR0913, PLR0917
         LOGGER.warning(
             "No host nameserver found; guest DNS falls back to %s", GUEST_DNS_FALLBACK
         )
-    ca_bundle = os.environ.get(CA_BUNDLE_VARIABLE)
     return MicrovmConfig(
         kernel_path=artifacts.kernel_path,
         initramfs_path=artifacts.initramfs_path,
         usr_squashfs_path=artifacts.usr_squashfs_path,
         passt_path=passt_path,
+        passt_socket_path=runtime_paths.passt_socket_path,
+        passt_pid_path=runtime_paths.passt_pid_path,
         dns_forward_target=dns_forward_target,
-        ca_bundle_path=None if ca_bundle is None else Path(ca_bundle),
         memory_mib=default_memory_mib(),
         cpu_topology=default_cpu_topology(),
-        shares=(workspace_share, exchange_share),
+        shares=(workspace_share, exchange_share, create_ca_share(runtime_paths)),
         ssh_host_port=ssh_host_port,
         ssh_public_key=public_key,
-        console_log_path=runtime_paths.runtime_path / "console.log",
+        console_log_path=runtime_paths.console_log_path,
     )
 
 
@@ -1157,15 +1195,15 @@ def run_microvm(command: Sequence[str]) -> int:
             )
             qemu_command = build_qemu_command(microvm_config)
             virtiofsd_path = resolve_executable("virtiofsd")
-            virtiofsd_commands = tuple(
-                build_virtiofsd_command(
+            backend_commands = {
+                f"{share.tag} virtiofsd": build_virtiofsd_command(
                     virtiofsd_path=virtiofsd_path,
                     share=share,
                     host_uid=os.getuid(),
                     host_gid=os.getgid(),
                 )
                 for share in microvm_config.shares
-            )
+            } | {"passt": build_passt_command(microvm_config)}
             ssh_command = build_ssh_command(
                 SshSession(
                     private_key_path=private_key_path,
@@ -1177,9 +1215,9 @@ def run_microvm(command: Sequence[str]) -> int:
             )
             LOGGER.info("Booting VM")
             if debug_enabled():
-                print_commands((*virtiofsd_commands, qemu_command, ssh_command))
+                print_commands((*backend_commands.values(), qemu_command, ssh_command))
             return run_processes(
-                virtiofsd_commands=virtiofsd_commands,
+                backend_commands=backend_commands,
                 qemu_command=qemu_command,
                 ssh_command=ssh_command,
                 config=microvm_config,
@@ -1212,31 +1250,29 @@ def print_commands(commands: Sequence[Sequence[str]]) -> None:
 
 
 def run_processes(
-    virtiofsd_commands: Sequence[Sequence[str]],
+    backend_commands: Mapping[str, Sequence[str]],
     qemu_command: Sequence[str],
     ssh_command: Sequence[str],
     config: MicrovmConfig,
     trace: BootTrace,
 ) -> int:
-    """Run the backends and QEMU, drive the foreground ssh session, then clean up."""
+    """Run the named backends and QEMU, drive the foreground ssh session, then clean up."""
     console_log_path = config.console_log_path
-    socket_paths = [share.socket_path for share in config.shares]
-    virtiofsd_processes: list[subprocess.Popen[bytes]] = []
+    share_socket_paths = [share.socket_path for share in config.shares]
+    backends: dict[str, subprocess.Popen[bytes]] = {}
     die_with_launcher = functools.partial(die_with_parent, os.getpid(), signal.SIGKILL)
     try:
-        virtiofsd_processes.extend(
-            subprocess.Popen(
+        for name, command in backend_commands.items():
+            backends[name] = subprocess.Popen(
                 command,
                 stdout=verbose_subprocess_stdout(),
                 stderr=subprocess.STDOUT,
                 preexec_fn=die_with_launcher,  # noqa: PLW1509
             )
-            for command in virtiofsd_commands
-        )
-        trace.mark(HOST_TRACE_VIRTIOFSD_LAUNCHED)
-        wait_for_virtiofsd(virtiofsd_processes, socket_paths)
-        trace.mark(HOST_TRACE_VIRTIOFSD_READY)
-        with console_log_path.open("wb") as console_log:
+        trace.mark(HOST_TRACE_BACKENDS_LAUNCHED)
+        wait_for_backends(backends, share_socket_paths, config.passt_pid_path)
+        trace.mark(HOST_TRACE_BACKENDS_READY)
+        with open_console_log(console_log_path) as console_log:
             qemu_process = subprocess.Popen(
                 qemu_command,
                 stdout=console_log,
@@ -1247,27 +1283,54 @@ def run_processes(
             try:
                 if config.cpu_topology.pin is not None:
                     pin_vcpus(qemu_process, config.cpu_topology.pin)
-                wait_for_guest_ready(qemu_process, console_log_path)
+                wait_for_guest_ready(qemu_process, backends, console_log_path)
                 trace.mark(HOST_TRACE_GUEST_READY)
-                return run_ssh_session(ssh_command)
+                return run_ssh_session(ssh_command, qemu_process, backends)
             finally:
                 terminate_process(qemu_process)
+                if debug_enabled():
+                    report_console_log(console_log_path)
+                report_boot_trace(trace, console_log_path)
     finally:
-        for process in virtiofsd_processes:
+        for process in backends.values():
             terminate_process(process)
-        if debug_enabled():
-            report_console_log(console_log_path)
-        report_boot_trace(trace, console_log_path)
 
 
-def run_ssh_session(ssh_command: Sequence[str]) -> int:
-    """Run the foreground ssh client, returning its exit status."""
+@contextlib.contextmanager
+def open_console_log(path: Path) -> Generator[BinaryIO]:
+    """Open the guest console log for writing, deleted on exit except after an error, whose notes give its path."""
+    with path.open("wb") as console_log:
+        try:
+            yield console_log
+        except Exception as error:
+            error.add_note(f"Guest console log: {path}")
+            raise
+        except BaseException:
+            path.unlink()
+            raise
+        path.unlink()
+
+
+def run_ssh_session(
+    ssh_command: Sequence[str],
+    qemu_process: subprocess.Popen[bytes],
+    backends: Mapping[str, subprocess.Popen[bytes]],
+) -> int:
+    """Run the foreground ssh client, returning its exit status, or raising RuntimeError once a backend fails."""
     ssh_process = subprocess.Popen(
         ssh_command,
         # ssh restores the terminal on SIGTERM
         preexec_fn=functools.partial(die_with_parent, os.getpid(), signal.SIGTERM),  # noqa: PLW1509
     )
     try:
+        # Block until any child exits, leaving its status for its own Popen to collect.
+        os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOWAIT)
+        raise_on_unexpected_backend_exit(
+            backends,
+            qemu_process,
+            "during the session",
+            check_for_late_exit=ssh_process.poll() == SSH_FAILURE_STATUS,
+        )
         return ssh_process.wait()
     except KeyboardInterrupt:
         return signal.SIGINT.value
@@ -1277,11 +1340,10 @@ def run_ssh_session(ssh_command: Sequence[str]) -> int:
 
 def report_console_log(console_log_path: Path) -> None:
     """Print the captured guest console log to stderr."""
-    if console_log_path.is_file():
-        print(
-            console_log_path.read_text(encoding="utf-8", errors="replace"),
-            file=sys.stderr,
-        )
+    print(
+        console_log_path.read_text(encoding="utf-8", errors="replace"),
+        file=sys.stderr,
+    )
 
 
 def poll_until(timeout_seconds: float, ready: Callable[[], bool], message: str) -> None:
@@ -1295,33 +1357,63 @@ def poll_until(timeout_seconds: float, ready: Callable[[], bool], message: str) 
 
 
 def ensure_processes_alive(
-    processes: Sequence[subprocess.Popen[bytes]], message: str
+    processes: Mapping[str, subprocess.Popen[bytes]], stage: str
 ) -> None:
-    """Raise RuntimeError if any of the processes has already exited."""
-    if any(process.poll() is not None for process in processes):
-        raise RuntimeError(message)
+    """Raise RuntimeError with the name, status and stage of a process that has already exited."""
+    for name, process in processes.items():
+        status = process.poll()
+        if status is not None:
+            raise RuntimeError(f"{name} exited with status {status} {stage}")
 
 
-def wait_for_virtiofsd(
-    processes: Sequence[subprocess.Popen[bytes]],
-    socket_paths: Sequence[Path],
+def raise_on_unexpected_backend_exit(
+    backends: Mapping[str, subprocess.Popen[bytes]],
+    qemu_process: subprocess.Popen[bytes],
+    stage: str,
+    *,
+    check_for_late_exit: bool = False,
 ) -> None:
-    """Wait until virtiofsd sockets are ready for QEMU."""
+    """Raise RuntimeError if a backend has exited while QEMU keeps running."""
+    # A dying backend can drop the ssh connection before it is seen gone.
+    if not check_for_late_exit and all(
+        process.poll() is None for process in backends.values()
+    ):
+        return
+    # Backends also exit when QEMU does, and can be seen gone first.
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        qemu_process.wait(timeout=DEFAULT_SHUTDOWN_TIMEOUT_SECONDS)
+        return
+    ensure_processes_alive(backends, stage)
+
+
+def wait_for_backends(
+    backends: Mapping[str, subprocess.Popen[bytes]],
+    share_socket_paths: Sequence[Path],
+    passt_pid_path: Path,
+) -> None:
+    """Wait until every backend accepts connections from QEMU."""
 
     def ready() -> bool:
-        """Report whether every socket exists, raising if a backend exited early."""
-        ensure_processes_alive(processes, "virtiofsd exited before QEMU started")
-        return all(socket_path.exists() for socket_path in socket_paths)
+        """Report whether every backend is ready, raising if one exited early."""
+        ensure_processes_alive(backends, "before QEMU started")
+        # passt creates its PID file early, but only fills it once initialized.
+        return (
+            passt_pid_path.exists()
+            and passt_pid_path.stat().st_size > 0
+            and all(socket_path.exists() for socket_path in share_socket_paths)
+        )
 
     poll_until(
-        VIRTIOFSD_SOCKET_TIMEOUT_SECONDS,
+        BACKEND_READY_TIMEOUT_SECONDS,
         ready,
-        "Timed out waiting for virtiofsd sockets",
+        "Timed out waiting for the backends",
     )
 
 
 def wait_for_guest_ready(
-    qemu_process: subprocess.Popen[bytes], console_log_path: Path
+    qemu_process: subprocess.Popen[bytes],
+    backends: Mapping[str, subprocess.Popen[bytes]],
+    console_log_path: Path,
 ) -> None:
     """Wait until the guest sshd is listening, announced by the ready marker.
 
@@ -1338,6 +1430,9 @@ def wait_for_guest_ready(
                 raise RuntimeError(line.removeprefix(GUEST_FATAL_PREFIX))
         if exited:
             raise RuntimeError("QEMU exited before the guest became ready")
+        raise_on_unexpected_backend_exit(
+            backends, qemu_process, "before the guest became ready"
+        )
         return GUEST_READY_MARKER in console
 
     poll_until(
@@ -1357,7 +1452,7 @@ def discover_vcpu_threads(
     def ready() -> bool:
         """Report whether every vCPU thread is named, raising if QEMU exited early."""
         ensure_processes_alive(
-            (qemu_process,), "QEMU exited before its vCPU threads appeared"
+            {"QEMU": qemu_process}, "before its vCPU threads appeared"
         )
         for tid_path in task_dir.iterdir():
             try:

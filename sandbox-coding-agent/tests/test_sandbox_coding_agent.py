@@ -2386,8 +2386,8 @@ class ClaudeProjectSlugTests(unittest.TestCase):
         self.assertTrue(slug.endswith("-fn0i87"))
 
 
-class ClaudeMdSymlinksTests(TempDirTestCase):
-    """Tests of the CLAUDE.md link pairs derived from the project's AGENTS.md files."""
+class ClaudeSymlinksTests(TempDirTestCase):
+    """Tests of the link pairs exposing the project's agent-neutral files to Claude Code."""
 
     def make_agents_md(self, root: Path, relative: str) -> Path:
         """Create an AGENTS.md in a subdirectory of root, creating parents, and return it."""
@@ -2396,27 +2396,33 @@ class ClaudeMdSymlinksTests(TempDirTestCase):
         agents_md.write_text("instructions")
         return agents_md
 
-    def test_agents_md_through_max_depth(self) -> None:
-        """Pair every AGENTS.md down to the maximum depth, and none below it."""
+    def make_skills(self, root: Path, relative: str) -> None:
+        """Create an .agents/skills in a subdirectory of root, creating parents."""
+        (root / relative / ".agents/skills").mkdir(parents=True)
+
+    def test_links_through_max_depth(self) -> None:
+        """Pair both sources down to the maximum depth, beside an existing .claude or not."""
         cwd = self.make_temp_dir()
-        paired = [
-            self.make_agents_md(cwd, "."),
-            self.make_agents_md(cwd, "docs"),
-            self.make_agents_md(cwd, "src/lib"),
-        ]
+        expected: list[tuple[Path, Path]] = []
+        for relative in (".", "docs", "src/lib"):
+            self.make_agents_md(cwd, relative)
+            self.make_skills(cwd, relative)
+            expected += [
+                (Path("AGENTS.md"), cwd / relative / "CLAUDE.md"),
+                (Path("../.agents/skills"), cwd / relative / ".claude/skills"),
+            ]
         self.make_agents_md(cwd, "src/lib/inner")
+        self.make_skills(cwd, "src/lib/inner")
+        (cwd / "docs/.claude").mkdir()
 
-        self.assertEqual(
-            dict(launcher.claude_md_symlinks(cwd)),
-            {agents_md: agents_md.with_name("CLAUDE.md") for agents_md in paired},
-        )
+        self.assertCountEqual(launcher.claude_symlinks(cwd), expected)
 
-    def test_no_agents_md(self) -> None:
-        """Pair nothing when the project holds no AGENTS.md."""
+    def test_no_link_source(self) -> None:
+        """Pair nothing when the project holds no link source."""
         cwd = self.make_temp_dir()
         (cwd / "docs").mkdir()
 
-        self.assertEqual(launcher.claude_md_symlinks(cwd), ())
+        self.assertEqual(launcher.claude_symlinks(cwd), ())
 
     def test_agents_md_path_types(self) -> None:
         """Pair a symlinked AGENTS.md file, and no path that is not a file."""
@@ -2428,77 +2434,113 @@ class ClaudeMdSymlinksTests(TempDirTestCase):
         (cwd / "directory/AGENTS.md").mkdir(parents=True)
 
         self.assertEqual(
-            launcher.claude_md_symlinks(cwd),
-            ((linked, linked.with_name("CLAUDE.md")),),
+            launcher.claude_symlinks(cwd),
+            ((Path("AGENTS.md"), cwd / "linked/CLAUDE.md"),),
         )
 
     def test_existing_claude_md(self) -> None:
         """Skip only the directory already holding a CLAUDE.md, down to a dangling symlink."""
         cwd = self.make_temp_dir()
         self.make_agents_md(cwd, "docs")
-        nested = self.make_agents_md(cwd, "docs/api")
+        self.make_agents_md(cwd, "docs/api")
         (cwd / "docs/CLAUDE.md").symlink_to(cwd / "docs/gone.md")
 
         self.assertEqual(
-            launcher.claude_md_symlinks(cwd),
-            ((nested, nested.with_name("CLAUDE.md")),),
+            launcher.claude_symlinks(cwd),
+            ((Path("AGENTS.md"), cwd / "docs/api/CLAUDE.md"),),
         )
 
     def test_symlinked_dirs(self) -> None:
-        """Skip symlinked subdirectories, whose links bwrap cannot create."""
+        """Skip symlinked subdirectories."""
         cwd = self.make_temp_dir()
-        launch_dir_md = self.make_agents_md(cwd, ".")
+        self.make_agents_md(cwd, ".")
         outside = self.make_agents_md(self.make_temp_dir(), "shared")
         (cwd / "linked").symlink_to(outside.parent)
         (cwd / "self").symlink_to(cwd)
 
         self.assertEqual(
-            launcher.claude_md_symlinks(cwd), ((launch_dir_md, cwd / "CLAUDE.md"),)
+            launcher.claude_symlinks(cwd), ((Path("AGENTS.md"), cwd / "CLAUDE.md"),)
         )
 
     def test_unreadable_dirs(self) -> None:
         """Skip subdirectories the user cannot list."""
         cwd = self.make_temp_dir()
-        launch_dir_md = self.make_agents_md(cwd, ".")
+        self.make_agents_md(cwd, ".")
         private = self.make_agents_md(cwd, "private").parent
         private.chmod(0o000)
         self.addCleanup(private.chmod, 0o700)
 
         self.assertEqual(
-            launcher.claude_md_symlinks(cwd), ((launch_dir_md, cwd / "CLAUDE.md"),)
+            launcher.claude_symlinks(cwd), ((Path("AGENTS.md"), cwd / "CLAUDE.md"),)
         )
 
     def test_unsearchable_dirs(self) -> None:
         """Skip subdirectories the user can list but not search."""
         cwd = self.make_temp_dir()
-        launch_dir_md = self.make_agents_md(cwd, ".")
+        self.make_agents_md(cwd, ".")
         private = self.make_agents_md(cwd, "private").parent
         private.chmod(0o400)
         self.addCleanup(private.chmod, 0o700)
 
         self.assertEqual(
-            launcher.claude_md_symlinks(cwd), ((launch_dir_md, cwd / "CLAUDE.md"),)
+            launcher.claude_symlinks(cwd), ((Path("AGENTS.md"), cwd / "CLAUDE.md"),)
         )
 
-    def test_spec_uses_launch_dir(self) -> None:
-        """Derive the claude spec symlinks from the launch directory."""
+    def test_skills_path_types(self) -> None:
+        """Pair a symlink to a skills directory but not a file or missing path."""
         cwd = self.make_temp_dir()
-        agents_md = self.make_agents_md(cwd, "docs")
-
-        module = load_launcher(cwd=cwd)
+        (cwd / "empty/.agents").mkdir(parents=True)
+        (cwd / "file/.agents").mkdir(parents=True)
+        (cwd / "file/.agents/skills").touch()
+        (cwd / "shared").mkdir()
+        (cwd / ".agents").mkdir()
+        (cwd / ".agents/skills").symlink_to("../shared")
 
         self.assertEqual(
-            module.AGENTS["claude"].symlinks, ((agents_md, cwd / "docs/CLAUDE.md"),)
+            launcher.claude_symlinks(cwd),
+            ((Path("../.agents/skills"), cwd / ".claude/skills"),),
         )
 
-    def test_spec_of_another_entry_agent(self) -> None:
-        """Leave the claude spec symlinks empty when another agent is launched."""
+    def test_existing_claude_skills(self) -> None:
+        """Skip only the directory already holding .claude/skills, down to a dangling symlink."""
         cwd = self.make_temp_dir()
-        self.make_agents_md(cwd, ".")
+        self.make_skills(cwd, ".")
+        self.make_skills(cwd, "docs")
+        self.make_skills(cwd, "docs/api")
+        (cwd / ".claude/skills").mkdir(parents=True)
+        (cwd / "docs/.claude").mkdir()
+        (cwd / "docs/.claude/skills").symlink_to(cwd / "docs/gone")
 
-        module = load_launcher(cwd=cwd, agent="codex")
+        self.assertEqual(
+            launcher.claude_symlinks(cwd),
+            ((Path("../.agents/skills"), cwd / "docs/api/.claude/skills"),),
+        )
 
-        self.assertEqual(module.AGENTS["claude"].symlinks, ())
+    def test_symlinked_claude_dir(self) -> None:
+        """Skip .claude symlinks regardless of their target."""
+        for target in (self.make_temp_dir(), Path(".agents"), Path("missing")):
+            with self.subTest(target=target):
+                cwd = self.make_temp_dir()
+                self.make_skills(cwd, ".")
+                (cwd / ".claude").symlink_to(target)
+
+                self.assertEqual(launcher.claude_symlinks(cwd), ())
+
+    def test_project_links_by_entry_agent(self) -> None:
+        """Expose both project links only when launching Claude."""
+        cwd = self.make_temp_dir()
+        self.make_agents_md(cwd, "docs")
+        self.make_skills(cwd, "docs")
+        links = (
+            (Path("AGENTS.md"), cwd / "docs/CLAUDE.md"),
+            (Path("../.agents/skills"), cwd / "docs/.claude/skills"),
+        )
+
+        for agent, expected in (("claude", links), ("codex", ())):
+            with self.subTest(agent=agent):
+                module = load_launcher(cwd=cwd, agent=agent)
+
+                self.assertCountEqual(module.AGENTS["claude"].symlinks, expected)
 
 
 class ConfirmCwdTests(TempDirTestCase):

@@ -1529,48 +1529,44 @@ class AgentSpecificTests(SandboxTestCase):
         self.assertEqual(logged_in.returncode, 0)
         self.assertNotIn("codex login", logged_in.stderr)
 
-    def test_claude_md_symlink_created_for_agents_md(self) -> None:
-        """Symlink CLAUDE.md to an existing AGENTS.md in the project."""
-        (self.fixture.project_dir / "AGENTS.md").write_text("project instructions")
+    def test_claude_symlinks_created_for_project_files(self) -> None:
+        """Expose AGENTS.md and .agents/skills through persistent links, down to the maximum depth."""
+        project = self.fixture.project_dir
+        docs = project / "docs"
+        deep = project / "src/lib/inner"
+        for directory in (project, docs, deep):
+            skill = directory / ".agents/skills/probe"
+            skill.mkdir(parents=True)
+            (skill / "SKILL.md").write_text(f"{directory.name} skill")
+            (directory / "AGENTS.md").write_text(f"{directory.name} instructions")
+        (docs / ".claude").mkdir()
 
         report = self.run_probe(
             [
-                Op("is_link", OpKind.ISLINK, self.fixture.project_dir / "CLAUDE.md"),
-                Op("target", OpKind.READLINK, self.fixture.project_dir / "CLAUDE.md"),
-                Op("content", OpKind.READ, self.fixture.project_dir / "CLAUDE.md"),
+                Op("root_md", OpKind.READ, project / "CLAUDE.md"),
+                Op(
+                    "root_skill", OpKind.READ, project / ".claude/skills/probe/SKILL.md"
+                ),
+                Op("docs_md", OpKind.READ, docs / "CLAUDE.md"),
+                Op("docs_skill", OpKind.READ, docs / ".claude/skills/probe/SKILL.md"),
+                Op("deep_md_exists", OpKind.LEXISTS, deep / "CLAUDE.md"),
+                Op("deep_claude_exists", OpKind.LEXISTS, deep / ".claude"),
             ],
             agent="claude",
         )
 
-        self.assertEqual(report["is_link"], True)
-        self.assertEqual(report["target"], str(self.fixture.project_dir / "AGENTS.md"))
-        self.assertEqual(report["content"], "project instructions")
-        # the symlink is created on the bind-mounted project, so it persists
-        self.assertTrue((self.fixture.project_dir / "CLAUDE.md").is_symlink())
-
-    def test_claude_md_symlink_created_for_nested_agents_md(self) -> None:
-        """Symlink CLAUDE.md beside a nested AGENTS.md, down to the maximum depth."""
-        docs = self.fixture.project_dir / "docs"
-        deep = self.fixture.project_dir / "src/lib/inner"
-        deep.mkdir(parents=True)
-        docs.mkdir()
-        (docs / "AGENTS.md").write_text("docs instructions")
-        (deep / "AGENTS.md").write_text("deep instructions")
-
-        report = self.run_probe(
-            [
-                Op("is_link", OpKind.ISLINK, docs / "CLAUDE.md"),
-                Op("target", OpKind.READLINK, docs / "CLAUDE.md"),
-                Op("content", OpKind.READ, docs / "CLAUDE.md"),
-                Op("deep_exists", OpKind.LEXISTS, deep / "CLAUDE.md"),
-            ],
-            agent="claude",
-        )
-
-        self.assertEqual(report["is_link"], True)
-        self.assertEqual(report["target"], str(docs / "AGENTS.md"))
-        self.assertEqual(report["content"], "docs instructions")
-        self.assertEqual(report["deep_exists"], False)
+        self.assertEqual(report["root_md"], f"{project.name} instructions")
+        self.assertEqual(report["root_skill"], f"{project.name} skill")
+        self.assertEqual(report["docs_md"], "docs instructions")
+        self.assertEqual(report["docs_skill"], "docs skill")
+        self.assertEqual(report["deep_md_exists"], False)
+        self.assertEqual(report["deep_claude_exists"], False)
+        # the symlinks are created on the bind-mounted project, so they persist
+        for directory in (project, docs):
+            self.assertEqual((directory / "CLAUDE.md").readlink(), Path("AGENTS.md"))
+            self.assertEqual(
+                (directory / ".claude/skills").readlink(), Path("../.agents/skills")
+            )
 
     def test_no_claude_md_symlink_without_agents_md(self) -> None:
         """Create no CLAUDE.md symlink when the project has no AGENTS.md."""

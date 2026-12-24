@@ -541,12 +541,12 @@ def claude_env(config_dir: Path, store_holder: Path | None) -> dict[str, str]:
     return env
 
 
-def claude_md_symlinks(cwd: Path) -> tuple[tuple[Path, Path], ...]:
-    """Return the AGENTS.md to CLAUDE.md link pairs of cwd and its subdirectories."""
+def claude_symlinks(cwd: Path) -> tuple[tuple[Path, Path], ...]:
+    """Return the link pairs exposing the AGENTS.md and .agents/skills of cwd and its subdirectories to Claude Code."""
     # before Python 3.14, pathlib predicates raise PermissionError in an unsearchable dir
     dirs = [cwd]
     level = [cwd]
-    for _ in range(CLAUDE_MD_MAX_DEPTH):
+    for _ in range(CLAUDE_LINKS_MAX_DEPTH):
         children: list[Path] = []
         for d in level:
             with contextlib.suppress(PermissionError):
@@ -558,13 +558,24 @@ def claude_md_symlinks(cwd: Path) -> tuple[tuple[Path, Path], ...]:
                 ]
         level = children
         dirs += level
+    # relative targets, to keep the links valid once the project is moved
     pairs: list[tuple[Path, Path]] = []
     for d in dirs:
         agents_md = d / "AGENTS.md"
         claude_md = d / "CLAUDE.md"
+        agents_skills = d / ".agents/skills"
+        claude_dir = d / ".claude"
+        claude_skills = claude_dir / "skills"
         with contextlib.suppress(PermissionError):
             if agents_md.is_file() and not claude_md.exists(follow_symlinks=False):
-                pairs.append((agents_md, claude_md))
+                pairs.append((Path("AGENTS.md"), claude_md))
+            if (
+                agents_skills.is_dir()
+                # the target of a symlinked .claude may be missing in the sandbox
+                and not claude_dir.is_symlink()
+                and not claude_skills.exists(follow_symlinks=False)
+            ):
+                pairs.append((Path("../.agents/skills"), claude_skills))
     return tuple(pairs)
 
 
@@ -941,8 +952,8 @@ UNJAIL_MOUNTS: list[Mount] = (
 BASE36_DIGITS = string.digits + string.ascii_lowercase
 CLAUDE_SLUG_MAX_LEN = 200
 
-# deepest subdirectory level searched for an AGENTS.md to expose as CLAUDE.md
-CLAUDE_MD_MAX_DEPTH = 2
+# deepest subdirectory level searched for files to link under the names Claude Code reads
+CLAUDE_LINKS_MAX_DEPTH = 2
 
 # sandbox dir of the launcher's own runtime paths
 LAUNCHER_RUN_DIR = Path("/run/sandbox-coding-agent")
@@ -1115,7 +1126,7 @@ AGENTS: dict[str, AgentSpec] = {
             Mount(Path("/opt/claude-code"), MountKind.BIND_RO),
         ),
         # the dict is built whatever the launched agent is, but these links only serve claude
-        symlinks=claude_md_symlinks(CWD) if AGENT == "claude" else (),
+        symlinks=claude_symlinks(CWD) if AGENT == "claude" else (),
         env=claude_env(HOME / ".claude", JJ_STORE_HOLDER),
     ),
     "codex": AgentSpec(

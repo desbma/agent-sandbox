@@ -1,4 +1,9 @@
-all: $(patsubst %.dot,%.svg,$(wildcard *.dot))
+sources := $(wildcard *.dot)
 
-%.svg: %.dot
-	dot -Tsvg $< -o $@
+all: $(sources:.dot=-light.svg) $(sources:.dot=-dark.svg)
+
+%-light.svg: %.dot
+	dot -Gbgcolor=transparent -Tsvg $< -o $@
+
+%-dark.svg: %-light.svg svg-dark
+	./svg-dark $< $@

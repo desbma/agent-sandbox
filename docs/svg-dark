@@ -1,0 +1,60 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.13"
+# dependencies = ["coloraide==8.18"]
+# ///
+"""Convert the colors of a light Graphviz SVG for a dark background."""
+
+import argparse
+import math
+import re
+from pathlib import Path
+
+from coloraide import Color  # ty: ignore[import-not-found]
+
+# Color in an SVG, with the text introducing it
+COLOR = re.compile(r'(\b(?:fill|stroke)="|stop-color:)(?!none"|url)([^";]*)')
+# Output OKLCH lightness for black and its decrease toward white
+BLACK_LIGHTNESS = 0.96
+LIGHTNESS_RANGE = 0.78
+# Gray chroma threshold and tint hue in OKLCH
+GRAY_CHROMA = 0.01
+GRAY_HUE = 253
+# OKLCH chroma up to which pale colors are strengthened
+PALE_CHROMA = 0.065
+# OKLCH hue of olive, distance under which hues are shifted, and maximum shift, in degrees
+OLIVE_HUE = 115
+OLIVE_RANGE = 90
+OLIVE_SHIFT = 17
+
+
+def recolor_for_dark_mode(match: re.Match[str]) -> str:
+    """Convert a matched color for a dark background."""
+    color = Color(match[2]).convert("oklch")
+    lightness, chroma, hue = color.coords()
+    dark = BLACK_LIGHTNESS - LIGHTNESS_RANGE * lightness**2
+    if chroma < GRAY_CHROMA:
+        # Weaker near black and white, where a tint shows more
+        color[:3] = dark, 0.1 * dark * (1 - dark), GRAY_HUE
+    else:
+        # Colored fills stay lighter than gray ones
+        dark = max(dark, BLACK_LIGHTNESS - LIGHTNESS_RANGE + 4 * min(chroma, 0.05))
+        if abs(hue - OLIVE_HUE) < OLIVE_RANGE:
+            hue += OLIVE_SHIFT * math.sin(math.radians(2 * (hue - OLIVE_HUE)))
+        color[:3] = dark, max(chroma, min(2 * chroma, PALE_CHROMA)), hue
+    return f"{match[1]}{color.convert('srgb').to_string(hex=True)}"
+
+
+def main() -> None:
+    """Write the dark version of the SVG given on the command line."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("light", type=Path, help="SVG to convert")
+    parser.add_argument("dark", type=Path, help="SVG to write")
+    args = parser.parse_args()
+    # Root fill for Graphviz text without an explicit color
+    svg = args.light.read_text().replace("<svg ", '<svg fill="black" ', 1)
+    args.dark.write_text(COLOR.sub(recolor_for_dark_mode, svg))
+
+
+if __name__ == "__main__":
+    main()

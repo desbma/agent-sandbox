@@ -102,8 +102,8 @@ digraph components {
   sandbox_exit -> pasta
   pasta -> proxy [taillabel="HTTPS", labeldistance=3.46, labelangle=20.3]
   proxy -> github [taillabel="+ gh token", labeldistance=6.17, labelangle=11.2]
-  proxy -> proxy_elbow [tailport=s, dir=none]
-  proxy_elbow -> internet_from_proxy
-  pasta -> pasta_elbow [tailport=s, dir=none]
-  pasta_elbow -> internet_from_pasta [taillabel="other traffic", labeldistance=15.05, labelangle=4.6]
+  proxy -> proxy_elbow [tailport=s, dir=none, headclip=false]
+  proxy_elbow -> internet_from_proxy [tailclip=false]
+  pasta -> pasta_elbow [tailport=s, dir=none, headclip=false]
+  pasta_elbow -> internet_from_pasta [tailclip=false, taillabel="other traffic", labeldistance=15.05, labelangle=4.6]
 }

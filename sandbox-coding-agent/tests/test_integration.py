@@ -541,6 +541,27 @@ class FilesystemTests(SandboxTestCase):
         self.assertEqual(report["ignore"], "*.swp\n")
         self.assertEqual(report["ignore_write"], "EROFS")
 
+    def test_microvm_images_are_read_only(self) -> None:
+        """Expose agent-microvm's guest images read-only to every sandbox."""
+        image = self.fixture.cache_home / "agent-microvm/build/usr.squashfs"
+        image.parent.mkdir(parents=True)
+        image.write_text("original")
+        cache = self.fixture.home / ".cache/agent-microvm"
+
+        report = self.run_probe(
+            [
+                Op("image", OpKind.READ, cache / "build/usr.squashfs"),
+                Op("image_write", OpKind.WRITE, cache / "build/usr.squashfs"),
+                Op("cache_write", OpKind.WRITE, cache / "current"),
+            ],
+            agent="claude",
+        )
+
+        self.assertEqual(report["image"], "original")
+        self.assertEqual(report["image_write"], "EROFS")
+        self.assertEqual(report["cache_write"], "EROFS")
+        self.assertEqual(image.read_text(), "original")
+
     def test_overlayfs_discards_writes(self) -> None:
         """Inherit overlay source content but keep writes out of the host."""
         cargo_home = self.fixture.root / "cargo"
@@ -1884,7 +1905,6 @@ class AgentSpecificTests(SandboxTestCase):
         self.assertEqual(self.run_launcher(agent="claude").returncode, 0)
 
         self.assertTrue((self.fixture.config_home / "claude").is_dir())
-        self.assertTrue((self.fixture.cache_home / "agent-microvm").is_dir())
 
 
 class ScratchModeTests(SandboxTestCase):

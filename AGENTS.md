@@ -75,11 +75,11 @@ From `agent-microvm/`:
 ```sh
 # needs outbound network
 AGENT_MICROVM_INTEGRATION=1 python3 -m unittest tests.test_integration
-# needs hyperfine 2 or later
+# needs hyperfine 2 or later and outbound network
 AGENT_MICROVM_PERFORMANCE=1 python3 -m unittest tests.test_performance
 ```
 
-To exercise an `agent-microvm` change end to end, boot a real VM with a command, e.g. `./agent-microvm uname -a`; the first run downloads Alpine artifacts and builds the rootfs.
+To exercise an `agent-microvm` change end to end, boot a real VM with a command, e.g. `./agent-microvm uname -a`. The agent sandbox mounts the host's guest images read-only: to try a recipe change, run `./agent-microvm --build` with `XDG_CACHE_HOME` set to a temporary directory, then boot with the same value.
 
 ## agent-microvm component
 
@@ -88,4 +88,5 @@ Design intent the code does not make obvious:
 - **Session-bound lifetime.** A VM lives exactly one foreground SSH session, and no VM outlives it, whatever ends the session.
 - **Native terminal.** Ctrl-C reaches the foreground guest process instead of killing the VM, the terminal behaves as on the host (type, locale, job control, resizes), and boot shows no noise unless debugging.
 - **Rejected alternatives.** Virtio-serial SSH, TAP/bridge networking and vsock were considered and rejected in favor of rootless QEMU `microvm` with SSH over passt TCP.
+- **Host-built images.** All sandboxes share the guest images, and none may write or lock them.
 - **Recipe version.** Bump it on any change to the guest init recipe or baked artifact contents, or existing caches keep running the old recipe.

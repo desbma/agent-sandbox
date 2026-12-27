@@ -97,7 +97,7 @@ Use `apk search -q <term>` only when you do not know the Alpine package name. If
 
 Do not work around missing tools with inferior substitutes when installing the correct package would be straightforward. The VM is disposable, package installs vanish on exit, and the package index is already populated.
 
-The rootfs is rebuilt whenever it is older than 7 days, so `apk` works without a manual `update`.
+The guest images are rebuilt weekly, so `apk` works without a manual `update`.
 
 ## Pre-installed packages
 

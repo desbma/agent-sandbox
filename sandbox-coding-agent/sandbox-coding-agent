@@ -1001,6 +1001,11 @@ MOUNTS: list[Mount] = [
     Mount(Path("/etc/ssl"), MountKind.BIND_RO),
     Mount(Path("/etc/terminfo"), MountKind.BIND_RO),
     # other
+    Mount(
+        XDG_CACHE_HOME / "agent-microvm",
+        MountKind.BIND_RO,
+        HOME / ".cache/agent-microvm",
+    ),
     Mount(XDG_CONFIG_HOME / "agents", MountKind.BIND_RO, HOME / ".config/agents"),
     Mount(
         XDG_CONFIG_HOME / "git/ignore", MountKind.BIND_RO, HOME / ".config/git/ignore"
@@ -1030,11 +1035,6 @@ MOUNTS: list[Mount] = [
     ),
     Mount(CWD / ".venv", MountKind.OVERLAYFS),
     # read-write binds
-    Mount(
-        XDG_CACHE_HOME / "agent-microvm",
-        MountKind.BIND_RW,
-        HOME / ".cache/agent-microvm",
-    ),
     Mount(CWD, MountKind.BIND_RW),
 ]
 

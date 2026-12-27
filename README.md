@@ -43,7 +43,7 @@ The sandbox and microVM scripts were preceded by experiments with different cont
 - Unshares **all** namespaces (cgroup, IPC, mount, network, PID, user, UTS)
 - Builds a filesystem tailored for the agent:
   - shared read-write: the current directory, and per-project handoff, review and exchange directories
-  - read-only: system directories (`/usr`, an allowlist of `/etc`...), agent instructions, a few tool configs, and the `.git`/`.jj` VCS directories
+  - read-only: system directories (`/usr`, an allowlist of `/etc`...), agent instructions, a few tool configs, the `agent-microvm` guest images, and the `.git`/`.jj` VCS directories
   - overlayfs, with writes kept in the sandbox: development caches (`cargo`, `uv`...) and build directories (Rust `target/`, Python `.venv`)
   - shadowed by an empty tmpfs, with only an allowlist mounted back: `$HOME`, `/run`, `/tmp`..., and in scratch mode (launch directory under `/tmp`) each agent's session history
 - Gives the agent its own network through [pasta](https://passt.top/): outgoing connections are allowed except to the host's loopback, where only DNS and the optional [`agent-proxy`](#agent-proxy) are reachable, and the ports the agent listens on in 18000-18099 are reachable from the host's loopback
@@ -130,10 +130,10 @@ Environment=https_proxy=http://proxy.example:8080 no_proxy=internal.example
 - Current directory shared read-write at `/home/user/workspace`
 - Persistent exchange directory shared at `/run/agent-microvm-exchange` in the guest, for artifacts that don't belong in the source tree
 - Carries the host's proxy variables and CA bundle (`SSL_CERT_FILE`) into the guest, `sudo` included, so packages install behind a proxy, [`agent-proxy`](#agent-proxy) included
-- The distribution is transparently rebuilt if needed, to always have up to date packages
+- A systemd service rebuilds the guest images weekly on the host with up-to-date packages
 - Supported host distributions: Arch Linux, Debian
 - Uses common tools: [`qemu`](https://www.qemu.org/) for virtualization and [`passt`](https://passt.top/) for networking
-- Startup overhead <3s hot, ~20s cold (first time only)
+- Startup overhead <3s
 
 ### Requirements
 
@@ -152,7 +152,16 @@ sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
 ### Usage
 
 1. Install the `agent-microvm` skill for your agent of choice. Look up its documentation for the possible locations.
-2. Ask the agent to use the skill, or let it use it when it sees fit.
+2. On the host, build the guest images now, then every week:
+
+```sh
+install -Dm644 -t ~/.config/systemd/user agent-microvm/agent-microvm-build.service agent-microvm/agent-microvm-build.timer
+systemctl --user daemon-reload
+systemctl --user start agent-microvm-build.service
+systemctl --user enable --now agent-microvm-build.timer
+```
+
+3. Ask the agent to use the skill, or let it use it when it sees fit.
 
 ## `agent-worker`
 

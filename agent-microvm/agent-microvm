@@ -13,7 +13,6 @@ import base64
 import contextlib
 import ctypes
 import dataclasses
-import fcntl
 import functools
 import ipaddress
 import logging
@@ -131,6 +130,7 @@ CA_SHARE_TAG = "host-ca"
 CA_MOUNTPOINT = Path("/run") / CA_SHARE_TAG
 GUEST_CA_BUNDLE_PATH = CA_MOUNTPOINT / "ca-bundle.crt"
 HELP_FLAGS = ("-h", "--help")
+BUILD_FLAG = "--build"
 GUEST_USR_LOWER_MOUNTPOINT = Path("/mnt/usr-lower")
 GUEST_USR_OVERLAY_UPPER = Path("/run/usr-overlay/upper")
 GUEST_USR_OVERLAY_WORK = Path("/run/usr-overlay/work")
@@ -166,10 +166,8 @@ SSH_FAILURE_STATUS = 255
 SIGNAL_EXIT_STATUS_BASE = 128
 PR_SET_PDEATHSIG = 1
 RUNTIME_PREFIX = f"{SCRIPT_NAME}-"
-PREPARE_LOCK_FILENAME = "prepare.lock"
-SESSION_LOCK_FILENAME = "session.lock"
+CURRENT_BUILD_LINK_NAME = "current"
 PREPARE_RECIPE_VERSION = 16
-ROOTFS_STATE_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
 BOOT_TRACE_ENV_VAR = "AGENT_MICROVM_BOOT_TRACE"
 HOST_TRACE_BACKENDS_LAUNCHED = "host:backends-launched"
 HOST_TRACE_BACKENDS_READY = "host:backends-ready"
@@ -238,24 +236,27 @@ class MicrovmConfig:
 class GuestArtifacts:
     """Persistent boot artifacts prepared for the Alpine guest."""
 
-    kernel_path: Path
-    initramfs_path: Path
-    usr_squashfs_path: Path
+    build_dir: Path
+
+    @property
+    def kernel_path(self) -> Path:
+        """Return the kernel image path."""
+        return self.build_dir / "vmlinuz-virt"
+
+    @property
+    def initramfs_path(self) -> Path:
+        """Return the boot initramfs path."""
+        return self.build_dir / "rootfs.cpio"
+
+    @property
+    def usr_squashfs_path(self) -> Path:
+        """Return the /usr squashfs image path."""
+        return self.build_dir / "usr.squashfs"
 
     @property
     def prepare_marker_path(self) -> Path:
         """Return the prepare recipe version marker path."""
-        return self.kernel_path.parent / "prepare-recipe-version"
-
-    @property
-    def lock_path(self) -> Path:
-        """Return the lock path serializing artifact preparation across processes."""
-        return self.kernel_path.parent / PREPARE_LOCK_FILENAME
-
-    @property
-    def session_lock_path(self) -> Path:
-        """Return the lock path sessions hold shared while these artifacts are in use."""
-        return self.kernel_path.parent / SESSION_LOCK_FILENAME
+        return self.build_dir / "prepare-recipe-version"
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -316,15 +317,27 @@ def exchange_dir() -> Path:
     )
 
 
-def default_artifacts() -> GuestArtifacts:
-    """Return default Alpine artifact paths."""
-    cache_home = xdg_directory("XDG_CACHE_HOME", Path.home() / ".cache")
-    base_path = cache_home / SCRIPT_NAME / f"alpine-{ALPINE_BRANCH}"
-    return GuestArtifacts(
-        kernel_path=base_path / "vmlinuz-virt",
-        initramfs_path=base_path / "rootfs.cpio",
-        usr_squashfs_path=base_path / "usr.squashfs",
-    )
+def artifact_cache_dir() -> Path:
+    """Return the directory holding the artifact builds and the link to the current one."""
+    return xdg_directory("XDG_CACHE_HOME", Path.home() / ".cache") / SCRIPT_NAME
+
+
+def current_artifacts() -> GuestArtifacts:
+    """Return the current artifacts, exiting if they are missing or come from another recipe."""
+    current_link = artifact_cache_dir() / CURRENT_BUILD_LINK_NAME
+    # Resolved once, for the files to come from a single build.
+    artifacts = GuestArtifacts(current_link.resolve())
+    remedy = f"Run `{SCRIPT_NAME} {BUILD_FLAG}` on the host"
+    try:
+        recipe_version = artifacts.prepare_marker_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        sys.exit(f"No guest images at {current_link}. {remedy}")
+    if recipe_version.strip() != str(PREPARE_RECIPE_VERSION):
+        sys.exit(
+            f"Guest images at {current_link} have recipe version {recipe_version.strip()}"
+            f" instead of {PREPARE_RECIPE_VERSION}. {remedy}"
+        )
+    return artifacts
 
 
 def default_cpu_topology() -> CpuTopology:
@@ -724,65 +737,29 @@ def pack_directory_initramfs(tree: Path) -> bytes:
     return result.stdout
 
 
-def ensure_artifacts(artifacts: GuestArtifacts) -> None:
-    """Prepare guest artifacts when the cached set is missing or stale.
-
-    The build runs under an exclusive lock, with a second freshness check once
-    held, so racing sessions never regenerate the rootfs in parallel.
-    """
-    if artifacts_are_current(artifacts):
-        return
-    with artifact_build_lock(artifacts):
-        if not artifacts_are_current(artifacts):
-            prepare_guest(artifacts)
-
-
-@contextlib.contextmanager
-def artifact_build_lock(artifacts: GuestArtifacts) -> Generator[None]:
-    """Hold an exclusive lock serializing artifact preparation across processes."""
-    lock_path = artifacts.lock_path
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("w") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
-        yield
-
-
-@contextlib.contextmanager
-def artifact_session_lock(artifacts: GuestArtifacts) -> Generator[None]:
-    """Hold a shared lock marking the artifact set as used by a live session."""
-    with artifacts.session_lock_path.open("w") as handle:
-        fcntl.flock(handle, fcntl.LOCK_SH)
-        yield
-
-
-def prune_stale_artifacts(artifacts: GuestArtifacts) -> None:
-    """Delete cached artifact directories left behind by previous Alpine pins."""
-    current_dir = artifacts.kernel_path.parent
-    for entry in current_dir.parent.glob("alpine-*"):
-        if entry == current_dir or not entry.is_dir():
-            continue
-        with contextlib.ExitStack() as lock_handles:
-            try:
-                # A held build lock means a launcher pinning this version is
-                # preparing it; a held session lock means one is about to boot.
-                for filename in (PREPARE_LOCK_FILENAME, SESSION_LOCK_FILENAME):
-                    handle = lock_handles.enter_context((entry / filename).open("w"))
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                LOGGER.info("Keeping in-use stale artifacts at %s", entry)
-                continue
-            LOGGER.info("Pruning stale artifacts at %s", entry)
+def build_artifacts() -> None:
+    """Build guest artifacts in a new directory, then atomically make them current."""
+    cache_dir = artifact_cache_dir()
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    current_link = cache_dir / CURRENT_BUILD_LINK_NAME
+    # Keep the current build, as VMs may still be starting from it.
+    kept_name = current_link.resolve().name
+    for entry in cache_dir.iterdir():
+        if entry.is_dir(follow_symlinks=False) and entry.name != kept_name:
+            LOGGER.info("Deleting old guest images at %s", entry)
             shutil.rmtree(entry)
+    artifacts = GuestArtifacts(cache_dir / time.strftime("build-%Y%m%d-%H%M%S"))
+    artifacts.build_dir.mkdir()
+    prepare_guest(artifacts)
+    staged_link = artifacts.build_dir / CURRENT_BUILD_LINK_NAME
+    # The target is relative to the link's final location.
+    staged_link.symlink_to(artifacts.build_dir.name)
+    staged_link.replace(current_link)
 
 
 def prepare_guest(artifacts: GuestArtifacts) -> None:
-    """Download Alpine artifacts, build the boot initramfs and the /usr squashfs."""
-    artifact_dir = artifacts.kernel_path.parent
-    artifact_dir.mkdir(parents=True, exist_ok=True)
-    kernel_staging = staging_path(artifacts.kernel_path)
-    initramfs_staging = staging_path(artifacts.initramfs_path)
-    usr_squashfs_staging = staging_path(artifacts.usr_squashfs_path)
-    download_file(ALPINE_KERNEL_URL, kernel_staging)
+    """Download Alpine artifacts, build the boot initramfs and the /usr squashfs, then mark the recipe version."""
+    download_file(ALPINE_KERNEL_URL, artifacts.kernel_path)
     with tempfile.TemporaryDirectory(prefix=RUNTIME_PREFIX) as build_dir:
         build_path = Path(build_dir)
         rootfs_archive = build_path / "minirootfs.tar.gz"
@@ -804,35 +781,8 @@ def prepare_guest(artifacts: GuestArtifacts) -> None:
         usr_tree = build_path / "usr-tree"
         (tree / "usr").rename(usr_tree)
         (tree / "usr").mkdir()
-        initramfs_staging.write_bytes(pack_directory_initramfs(tree))
-        build_usr_squashfs(usr_tree, usr_squashfs_staging)
-    publish_guest_artifacts(
-        artifacts, kernel_staging, initramfs_staging, usr_squashfs_staging
-    )
-
-
-def staging_path(final_path: Path) -> Path:
-    """Return the sibling staging path an artifact is built at before publishing."""
-    return final_path.with_name(f"{final_path.name}.new")
-
-
-def publish_guest_artifacts(
-    artifacts: GuestArtifacts,
-    kernel_staging: Path,
-    initramfs_staging: Path,
-    usr_squashfs_staging: Path,
-) -> None:
-    """Atomically move staged artifacts into place, marking the recipe version last.
-
-    The marker is dropped before publishing and rewritten only once every file
-    is in place, so an interrupted build never leaves a marked, mixed rootfs. The
-    renames keep any file descriptor a running guest already holds pointing at its
-    previous inode.
-    """
-    artifacts.prepare_marker_path.unlink(missing_ok=True)
-    kernel_staging.replace(artifacts.kernel_path)
-    initramfs_staging.replace(artifacts.initramfs_path)
-    usr_squashfs_staging.replace(artifacts.usr_squashfs_path)
+        artifacts.initramfs_path.write_bytes(pack_directory_initramfs(tree))
+        build_usr_squashfs(usr_tree, artifacts.usr_squashfs_path)
     artifacts.prepare_marker_path.write_text(
         f"{PREPARE_RECIPE_VERSION}\n", encoding="utf-8"
     )
@@ -841,7 +791,6 @@ def publish_guest_artifacts(
 def build_usr_squashfs(usr_tree: Path, output_path: Path) -> None:
     """Pack the /usr subtree into a read-only zstd squashfs image."""
     LOGGER.info("Building /usr squashfs")
-    output_path.unlink(missing_ok=True)
     run_quiet(
         (
             "mksquashfs",
@@ -1173,74 +1122,53 @@ def build_run_microvm_config(  # noqa: PLR0913, PLR0917
 
 def run_microvm(command: Sequence[str]) -> int:
     """Run a disposable QEMU microvm session."""
-    artifacts = default_artifacts()
+    artifacts = current_artifacts()
     workspace_path = Path.cwd().resolve()
-    ensure_artifacts(artifacts)
-    with artifact_session_lock(artifacts):
-        prune_stale_artifacts(artifacts)
-        runtime_paths = create_runtime_paths()
-        try:
-            passt_path = resolve_executable("passt")
-            ssh_host_port = find_free_tcp_port()
-            private_key_path, public_key = generate_ssh_keypair(
-                runtime_paths.runtime_path
+    runtime_paths = create_runtime_paths()
+    try:
+        passt_path = resolve_executable("passt")
+        ssh_host_port = find_free_tcp_port()
+        private_key_path, public_key = generate_ssh_keypair(runtime_paths.runtime_path)
+        microvm_config = build_run_microvm_config(
+            artifacts,
+            workspace_path,
+            runtime_paths,
+            passt_path,
+            public_key,
+            ssh_host_port,
+        )
+        qemu_command = build_qemu_command(microvm_config)
+        virtiofsd_path = resolve_executable("virtiofsd")
+        backend_commands = {
+            f"{share.tag} virtiofsd": build_virtiofsd_command(
+                virtiofsd_path=virtiofsd_path,
+                share=share,
+                host_uid=os.getuid(),
+                host_gid=os.getgid(),
             )
-            microvm_config = build_run_microvm_config(
-                artifacts,
-                workspace_path,
-                runtime_paths,
-                passt_path,
-                public_key,
-                ssh_host_port,
+            for share in microvm_config.shares
+        } | {"passt": build_passt_command(microvm_config)}
+        ssh_command = build_ssh_command(
+            SshSession(
+                private_key_path=private_key_path,
+                host_port=ssh_host_port,
+                command=tuple(command),
+                allocate_pty=sys.stdin.isatty(),
+                environment=forwarded_environment(),
             )
-            qemu_command = build_qemu_command(microvm_config)
-            virtiofsd_path = resolve_executable("virtiofsd")
-            backend_commands = {
-                f"{share.tag} virtiofsd": build_virtiofsd_command(
-                    virtiofsd_path=virtiofsd_path,
-                    share=share,
-                    host_uid=os.getuid(),
-                    host_gid=os.getgid(),
-                )
-                for share in microvm_config.shares
-            } | {"passt": build_passt_command(microvm_config)}
-            ssh_command = build_ssh_command(
-                SshSession(
-                    private_key_path=private_key_path,
-                    host_port=ssh_host_port,
-                    command=tuple(command),
-                    allocate_pty=sys.stdin.isatty(),
-                    environment=forwarded_environment(),
-                )
-            )
-            LOGGER.info("Booting VM")
-            if debug_enabled():
-                print_commands((*backend_commands.values(), qemu_command, ssh_command))
-            return run_processes(
-                backend_commands=backend_commands,
-                qemu_command=qemu_command,
-                ssh_command=ssh_command,
-                config=microvm_config,
-                trace=BootTrace(),
-            )
-        finally:
-            shutil.rmtree(runtime_paths.runtime_path)
-
-
-def artifacts_are_current(artifacts: GuestArtifacts) -> bool:
-    """Return whether guest artifacts match the current recipe and rebuild interval."""
-    marker = artifacts.prepare_marker_path
-    files = (
-        artifacts.kernel_path,
-        artifacts.initramfs_path,
-        artifacts.usr_squashfs_path,
-        marker,
-    )
-    if not all(path.is_file() for path in files):
-        return False
-    if marker.read_text(encoding="utf-8").strip() != str(PREPARE_RECIPE_VERSION):
-        return False
-    return time.time() - marker.stat().st_mtime <= ROOTFS_STATE_MAX_AGE_SECONDS
+        )
+        LOGGER.info("Booting VM")
+        if debug_enabled():
+            print_commands((*backend_commands.values(), qemu_command, ssh_command))
+        return run_processes(
+            backend_commands=backend_commands,
+            qemu_command=qemu_command,
+            ssh_command=ssh_command,
+            config=microvm_config,
+            trace=BootTrace(),
+        )
+    finally:
+        shutil.rmtree(runtime_paths.runtime_path)
 
 
 def print_commands(commands: Sequence[Sequence[str]]) -> None:
@@ -1501,6 +1429,7 @@ def usage() -> str:
     """Return the command-line usage text with resolved share paths."""
     return f"""\
 Usage: {SCRIPT_NAME} [COMMAND [ARG...]]
+       {SCRIPT_NAME} {BUILD_FLAG}
 
 Boot a fresh, throwaway Alpine microVM, run COMMAND inside it and exit, or open
 an interactive bash shell when no COMMAND is given. The guest has root through
@@ -1511,6 +1440,10 @@ COMMAND or the shell starts.
 The exchange directory persists across VMs:
   {EXCHANGE_MOUNTPOINT} in the guest
   {exchange_dir()} on the host
+
+{BUILD_FLAG} builds the guest images from the latest Alpine packages instead, in
+  {artifact_cache_dir()}
+Run it on the host before the first VM, then regularly to update the packages.
 """
 
 
@@ -1528,6 +1461,9 @@ def main() -> int:
     configure_logging()
     for signum in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, exit_on_signal)
+    if arguments == [BUILD_FLAG]:
+        build_artifacts()
+        return 0
     return run_microvm(arguments)
 
 

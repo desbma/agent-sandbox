@@ -36,8 +36,6 @@ INTEGRATION_ENV_VAR = "AGENT_MICROVM_INTEGRATION"
 INTEGRATION_ENABLED = os.environ.get(INTEGRATION_ENV_VAR) is not None
 SKIP_REASON = f"Set {INTEGRATION_ENV_VAR} to boot a real VM for these tests"
 GITHUB_HOSTED_RUNNER = os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
-# The warm-up boot builds all guest artifacts from scratch on a cold cache
-# (downloads, rootfs assembly, squashfs); later per-command boots reuse them.
 BUILD_TIMEOUT_SECONDS = 300.0
 GUEST_RUN_TIMEOUT_SECONDS = 10.0
 # leaves time for a slow package download
@@ -209,7 +207,7 @@ def run_true_with_dropbear_shim(
     shim_body: str, timeout: float = GUEST_RUN_TIMEOUT_SECONDS
 ) -> subprocess.CompletedProcess[str]:
     """Boot a throwaway VM from the cached artifacts, with dropbear shadowed by a shell function running shim_body, and run true."""
-    source = agent_microvm.default_artifacts()
+    source = agent_microvm.current_artifacts()
     shebang, body = agent_microvm.guest_init_script().split("\n", 1)
     with (
         tempfile.TemporaryDirectory() as cache_dir,
@@ -218,8 +216,10 @@ def run_true_with_dropbear_shim(
             os.environ, {"XDG_CACHE_HOME": cache_dir, "XDG_RUNTIME_DIR": cache_dir}
         ),
     ):
-        target = agent_microvm.default_artifacts()
-        target.kernel_path.parent.mkdir(parents=True)
+        target = agent_microvm.GuestArtifacts(
+            agent_microvm.artifact_cache_dir() / agent_microvm.CURRENT_BUILD_LINK_NAME
+        )
+        target.build_dir.mkdir(parents=True)
         target.kernel_path.symlink_to(source.kernel_path)
         target.usr_squashfs_path.symlink_to(source.usr_squashfs_path)
         overlay_path = Path(overlay_dir)
@@ -299,8 +299,15 @@ class MicrovmIntegrationTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        """Build artifacts and confirm a trivial boot before the test bodies."""
-        result = run_guest(("true",), timeout=BUILD_TIMEOUT_SECONDS)
+        """Build artifacts in a private cache and confirm a trivial boot before the test bodies."""
+        cache_home = cls.enterClassContext(tempfile.TemporaryDirectory())
+        cls.enterClassContext(
+            unittest.mock.patch.dict(os.environ, {"XDG_CACHE_HOME": cache_home})
+        )
+        result = run_guest(("--build",), timeout=BUILD_TIMEOUT_SECONDS)
+        if result.returncode != 0:
+            raise RuntimeError(f"Guest image build failed: {result.stderr}")
+        result = run_guest(("true",))
         if result.returncode != 0:
             raise RuntimeError(f"Warm-up boot failed: {result.stderr}")
 

@@ -3,7 +3,6 @@
 import base64
 import ctypes
 import errno
-import fcntl
 import functools
 import importlib.machinery
 import importlib.util
@@ -16,7 +15,6 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import threading
 import time
 import unittest
 import unittest.mock
@@ -36,7 +34,7 @@ INITRAMFS_PATH = Path("/images/alpine/rootfs.cpio")
 USR_SQUASHFS_PATH = Path("/images/alpine/usr.squashfs")
 PASST_PATH = Path("/usr/bin/passt")
 WORKSPACE_PATH = Path("/home/user/project")
-RUNTIME_DIR = Path(os.environ["XDG_RUNTIME_DIR"]) / SCRIPT_PATH.name
+RUNTIME_DIR = Path("/runtime") / SCRIPT_PATH.name
 WORKSPACE_SOCKET_PATH = RUNTIME_DIR / "workspace.sock"
 PASST_SOCKET_PATH = RUNTIME_DIR / "passt.sock"
 PASST_PID_PATH = RUNTIME_DIR / "passt.pid"
@@ -494,12 +492,7 @@ class MicrovmCommandTests(unittest.TestCase):
             destination.write_bytes(b"artifact")
 
         with tempfile.TemporaryDirectory() as temporary_directory:
-            artifact_dir = Path(temporary_directory)
-            artifacts = agent_microvm.GuestArtifacts(
-                kernel_path=artifact_dir / "vmlinuz-virt",
-                initramfs_path=artifact_dir / "rootfs.cpio",
-                usr_squashfs_path=artifact_dir / "usr.squashfs",
-            )
+            artifacts = agent_microvm.GuestArtifacts(Path(temporary_directory))
 
             with (
                 unittest.mock.patch.object(
@@ -536,7 +529,6 @@ class MicrovmCommandTests(unittest.TestCase):
                 artifacts.prepare_marker_path.read_text(encoding="utf-8"),
                 f"{agent_microvm.PREPARE_RECIPE_VERSION}\n",
             )
-            self.assertFalse(agent_microvm.staging_path(artifacts.kernel_path).exists())
 
     def test_resolve_minirootfs_url_picks_branch_minirootfs(self) -> None:
         """Build the minirootfs URL from the branch's latest-releases metadata."""
@@ -560,87 +552,6 @@ class MicrovmCommandTests(unittest.TestCase):
             f"{agent_microvm.ALPINE_RELEASE_BASE_URL}"
             "/alpine-minirootfs-3.24.1-x86_64.tar.gz",
         )
-
-    def test_ensure_artifacts_builds_once_under_concurrency(self) -> None:
-        """Serialize racing preparers so a stale rootfs is regenerated a single time."""
-        builds = 0
-        builds_lock = threading.Lock()
-
-        def seed_rootfs(_archive: Path, tree: Path) -> None:
-            """Populate the rootfs with the /usr subtree and account databases."""
-            (tree / "usr").mkdir()
-            for database in ("passwd", "group", "shadow"):
-                path = tree / "etc" / database
-                path.parent.mkdir(exist_ok=True)
-                path.write_text("root:x:0:0:root:/root:/bin/ash\n", encoding="utf-8")
-
-        def download(_url: str, destination: Path) -> None:
-            """Create a placeholder file at the download destination."""
-            destination.write_bytes(b"artifact")
-
-        def pack_initramfs(_tree: Path) -> bytes:
-            """Count the build and widen the race window."""
-            nonlocal builds
-            with builds_lock:
-                builds += 1
-            time.sleep(0.05)
-            return b"cpio"
-
-        def build_squashfs(_usr_tree: Path, output_path: Path) -> None:
-            """Emit a placeholder squashfs."""
-            output_path.write_bytes(b"squashfs")
-
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            artifact_dir = Path(temporary_directory)
-            artifacts = agent_microvm.GuestArtifacts(
-                kernel_path=artifact_dir / "vmlinuz-virt",
-                initramfs_path=artifact_dir / "rootfs.cpio",
-                usr_squashfs_path=artifact_dir / "usr.squashfs",
-            )
-            barrier = threading.Barrier(2)
-            failures: list[BaseException] = []
-
-            def prepare() -> None:
-                """Race a single preparer through the shared build lock."""
-                barrier.wait()
-                try:
-                    agent_microvm.ensure_artifacts(artifacts)
-                except BaseException as error:  # noqa: BLE001
-                    failures.append(error)
-
-            with (
-                unittest.mock.patch.object(
-                    agent_microvm, "download_file", side_effect=download
-                ),
-                unittest.mock.patch.object(agent_microvm, "resolve_minirootfs_url"),
-                unittest.mock.patch.object(
-                    agent_microvm, "extract_minirootfs", side_effect=seed_rootfs
-                ),
-                unittest.mock.patch.object(agent_microvm, "extract_modloop"),
-                unittest.mock.patch.object(agent_microvm, "install_alpine_packages"),
-                unittest.mock.patch.object(
-                    agent_microvm,
-                    "pack_directory_initramfs",
-                    side_effect=pack_initramfs,
-                ),
-                unittest.mock.patch.object(
-                    agent_microvm, "build_usr_squashfs", side_effect=build_squashfs
-                ),
-            ):
-                threads = [threading.Thread(target=prepare) for _ in range(2)]
-                for thread in threads:
-                    thread.start()
-                for thread in threads:
-                    thread.join()
-
-            self.assertEqual(failures, [])
-            self.assertEqual(builds, 1)
-            self.assertEqual(artifacts.initramfs_path.read_bytes(), b"cpio")
-            self.assertEqual(artifacts.usr_squashfs_path.read_bytes(), b"squashfs")
-            self.assertEqual(
-                artifacts.prepare_marker_path.read_text(encoding="utf-8"),
-                f"{agent_microvm.PREPARE_RECIPE_VERSION}\n",
-            )
 
     def test_build_usr_squashfs_runs_mksquashfs_with_zstd_and_root(self) -> None:
         """Pack the /usr tree with mksquashfs, zstd compression, and root ownership."""
@@ -723,14 +634,6 @@ class MicrovmCommandTests(unittest.TestCase):
                 f"PS1='{agent_microvm.GUEST_BASH_PROMPT}'\n",
             )
             self.assertEqual(stat.S_IMODE(prompt_path.stat().st_mode), 0o644)
-
-    def test_default_artifacts_paths(self) -> None:
-        """Resolve default Alpine artifact filenames under the cache directory."""
-        artifacts = agent_microvm.default_artifacts()
-
-        self.assertEqual(artifacts.kernel_path.name, "vmlinuz-virt")
-        self.assertEqual(artifacts.initramfs_path.name, "rootfs.cpio")
-        self.assertEqual(artifacts.usr_squashfs_path.name, "usr.squashfs")
 
     def test_packs_directory_tree_into_uncompressed_cpio(self) -> None:
         """Pack a rootfs tree into one root-owned uncompressed newc cpio."""
@@ -823,193 +726,6 @@ class MicrovmCommandTests(unittest.TestCase):
         missing = Path("/nonexistent") / "resolv.conf"
         with unittest.mock.patch.object(agent_microvm, "HOST_RESOLV_CONF", missing):
             self.assertIsNone(agent_microvm.host_dns_server())
-
-    def current_artifacts(self, artifact_dir: Path) -> agent_microvm.GuestArtifacts:
-        """Build artifacts with present files and a current, fresh recipe marker."""
-        artifacts = agent_microvm.GuestArtifacts(
-            kernel_path=artifact_dir / "vmlinuz-virt",
-            initramfs_path=artifact_dir / "rootfs.cpio",
-            usr_squashfs_path=artifact_dir / "usr.squashfs",
-        )
-        artifacts.kernel_path.write_bytes(b"")
-        artifacts.initramfs_path.write_bytes(b"")
-        artifacts.usr_squashfs_path.write_bytes(b"")
-        artifacts.prepare_marker_path.write_text(
-            f"{agent_microvm.PREPARE_RECIPE_VERSION}\n", encoding="utf-8"
-        )
-        return artifacts
-
-    def test_artifacts_not_current_when_files_missing(self) -> None:
-        """Report artifacts as not current when required files are missing."""
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            artifacts = agent_microvm.GuestArtifacts(
-                kernel_path=Path(temporary_directory) / "vmlinuz-virt",
-                initramfs_path=Path(temporary_directory) / "rootfs.cpio",
-                usr_squashfs_path=Path(temporary_directory) / "usr.squashfs",
-            )
-
-            self.assertFalse(agent_microvm.artifacts_are_current(artifacts))
-
-    def test_artifacts_not_current_when_recipe_marker_mismatches(self) -> None:
-        """Report artifacts as not current when the recipe marker version differs."""
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            artifacts = self.current_artifacts(Path(temporary_directory))
-            artifacts.prepare_marker_path.write_text("old\n", encoding="utf-8")
-
-            self.assertFalse(agent_microvm.artifacts_are_current(artifacts))
-
-    def test_artifacts_not_current_when_recipe_marker_is_too_old(self) -> None:
-        """Report artifacts as not current when the marker exceeds the rebuild interval."""
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            artifacts = self.current_artifacts(Path(temporary_directory))
-            stale_mtime = agent_microvm.time.time() - 8 * 24 * 60 * 60
-            os.utime(artifacts.prepare_marker_path, (stale_mtime, stale_mtime))
-
-            self.assertFalse(agent_microvm.artifacts_are_current(artifacts))
-
-    def test_rootfs_state_rebuild_interval_is_seven_days(self) -> None:
-        """Use a one-week rebuild interval for prepared guest artifacts."""
-        self.assertEqual(
-            agent_microvm.ROOTFS_STATE_MAX_AGE_SECONDS,
-            7 * 24 * 60 * 60,
-        )
-
-    def test_artifacts_not_current_when_usr_squashfs_is_missing(self) -> None:
-        """Report artifacts as not current when the /usr squashfs has not been built."""
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            artifacts = self.current_artifacts(Path(temporary_directory))
-            artifacts.usr_squashfs_path.unlink()
-
-            self.assertFalse(agent_microvm.artifacts_are_current(artifacts))
-
-    def test_artifacts_current_with_present_files_and_fresh_marker(self) -> None:
-        """Report artifacts as current when files exist and the recipe marker is fresh."""
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            artifacts = self.current_artifacts(Path(temporary_directory))
-
-            self.assertTrue(agent_microvm.artifacts_are_current(artifacts))
-
-    def test_prune_removes_stale_version_directories(self) -> None:
-        """Delete cached artifact directories of other Alpine versions."""
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            cache_root = Path(temporary_directory)
-            current_dir = cache_root / "alpine-v3.99"
-            current_dir.mkdir()
-            artifacts = self.current_artifacts(current_dir)
-            stale_dir = cache_root / "alpine-v3.98"
-            stale_dir.mkdir()
-            (stale_dir / "usr.squashfs").write_bytes(b"")
-            unrelated_dir = cache_root / "other"
-            unrelated_dir.mkdir()
-
-            agent_microvm.prune_stale_artifacts(artifacts)
-
-            self.assertFalse(stale_dir.exists())
-            self.assertTrue(current_dir.exists())
-            self.assertTrue(unrelated_dir.exists())
-
-    def test_prune_keeps_directory_with_held_build_lock(self) -> None:
-        """Keep a stale directory while another process holds its build lock."""
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            cache_root = Path(temporary_directory)
-            current_dir = cache_root / "alpine-v3.99"
-            current_dir.mkdir()
-            artifacts = self.current_artifacts(current_dir)
-            stale_dir = cache_root / "alpine-v3.98"
-            stale_dir.mkdir()
-            stale_artifacts = agent_microvm.GuestArtifacts(
-                kernel_path=stale_dir / "vmlinuz-virt",
-                initramfs_path=stale_dir / "rootfs.cpio",
-                usr_squashfs_path=stale_dir / "usr.squashfs",
-            )
-
-            with stale_artifacts.lock_path.open("w") as holder:
-                fcntl.flock(holder, fcntl.LOCK_EX)
-                agent_microvm.prune_stale_artifacts(artifacts)
-                self.assertTrue(stale_dir.exists())
-
-            agent_microvm.prune_stale_artifacts(artifacts)
-            self.assertFalse(stale_dir.exists())
-
-    def test_prune_keeps_directory_with_live_session(self) -> None:
-        """Keep a stale directory while a session holds its shared session lock."""
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            cache_root = Path(temporary_directory)
-            current_dir = cache_root / "alpine-v3.99"
-            current_dir.mkdir()
-            artifacts = self.current_artifacts(current_dir)
-            stale_dir = cache_root / "alpine-v3.98"
-            stale_dir.mkdir()
-            stale_artifacts = agent_microvm.GuestArtifacts(
-                kernel_path=stale_dir / "vmlinuz-virt",
-                initramfs_path=stale_dir / "rootfs.cpio",
-                usr_squashfs_path=stale_dir / "usr.squashfs",
-            )
-
-            with agent_microvm.artifact_session_lock(stale_artifacts):
-                agent_microvm.prune_stale_artifacts(artifacts)
-                self.assertTrue(stale_dir.exists())
-
-            agent_microvm.prune_stale_artifacts(artifacts)
-            self.assertFalse(stale_dir.exists())
-
-    def test_session_lock_is_shared(self) -> None:
-        """Admit concurrent sessions on the session lock but block exclusive takers."""
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            artifacts = self.current_artifacts(Path(temporary_directory))
-
-            with agent_microvm.artifact_session_lock(artifacts):
-                with artifacts.session_lock_path.open("w") as probe:
-                    fcntl.flock(probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                with (
-                    artifacts.session_lock_path.open("w") as probe,
-                    self.assertRaises(BlockingIOError),
-                ):
-                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-    def test_run_microvm_prunes_and_holds_session_lock(self) -> None:
-        """Prune stale versions and hold the session lock across the VM run."""
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            cache_root = Path(temporary_directory)
-            current_dir = cache_root / "alpine-v3.99"
-            current_dir.mkdir()
-            artifacts = self.current_artifacts(current_dir)
-            stale_dir = cache_root / "alpine-v3.98"
-            stale_dir.mkdir()
-
-            def probe_session_lock(**_kwargs: object) -> int:
-                """Assert the session lock is held while the VM runs."""
-                with (
-                    artifacts.session_lock_path.open("w") as probe,
-                    self.assertRaises(BlockingIOError),
-                ):
-                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return 0
-
-            with (
-                unittest.mock.patch.dict(
-                    os.environ, {"XDG_RUNTIME_DIR": temporary_directory}, clear=True
-                ),
-                unittest.mock.patch.object(
-                    agent_microvm, "default_artifacts", return_value=artifacts
-                ),
-                unittest.mock.patch.object(
-                    agent_microvm,
-                    "generate_ssh_keypair",
-                    return_value=(SSH_PRIVATE_KEY_PATH, PUBLIC_KEY),
-                ),
-                unittest.mock.patch.object(
-                    agent_microvm,
-                    "resolve_executable",
-                    side_effect=(Path("/usr/bin/passt"), Path("/usr/bin/virtiofsd")),
-                ),
-                unittest.mock.patch.object(
-                    agent_microvm, "run_processes", side_effect=probe_session_lock
-                ),
-            ):
-                self.assertEqual(agent_microvm.run_microvm(()), 0)
-
-            self.assertFalse(stale_dir.exists())
 
     def test_guest_init_powers_off_when_a_share_mount_fails(self) -> None:
         """Generate guest init that reports a failed share mount and powers off."""
@@ -1284,6 +1000,18 @@ class MicrovmCommandTests(unittest.TestCase):
 
             run_microvm.assert_not_called()
             printer.assert_called_once_with(agent_microvm.usage(), end="")
+
+    def test_main_builds_artifacts_for_build_flag(self) -> None:
+        """Build the guest artifacts and skip the VM run when asked for a build."""
+        with (
+            unittest.mock.patch.object(sys, "argv", ["agent-microvm", "--build"]),
+            unittest.mock.patch.object(agent_microvm, "run_microvm") as run_microvm,
+            unittest.mock.patch.object(agent_microvm, "build_artifacts") as build,
+        ):
+            self.assertEqual(agent_microvm.main(), 0)
+
+        run_microvm.assert_not_called()
+        build.assert_called_once_with()
 
     def test_skill_doc_states_current_alpine_version_and_arch(self) -> None:
         """Keep the SKILL.md Alpine version and arch in sync with the script constants."""
@@ -1633,17 +1361,18 @@ class MicrovmCommandTests(unittest.TestCase):
         self.assertEqual(run_microvm.call_args.args[0], ())
 
     def test_main_forwards_positional_command_to_guest(self) -> None:
-        """Forward positional CLI arguments as the guest command."""
-        argv = ("bash", "-c", "echo hi")
+        """Forward positional CLI arguments as the guest command, the build flag among them included."""
+        argv = ["cmake", "--build", "."]
         with (
-            unittest.mock.patch.object(sys, "argv", ("agent-microvm", *argv)),
+            unittest.mock.patch.object(sys, "argv", ["agent-microvm", *argv]),
+            unittest.mock.patch.object(agent_microvm, "build_artifacts"),
             unittest.mock.patch.object(
                 agent_microvm, "run_microvm", return_value=0
             ) as run_microvm,
         ):
             agent_microvm.main()
 
-        self.assertEqual(run_microvm.call_args.args[0], argv)
+        run_microvm.assert_called_once_with(argv)
 
     def test_die_with_parent_fails_child_whose_parent_changed(self) -> None:
         """Fail the child before exec when the expected parent is no longer its parent."""
@@ -1712,19 +1441,7 @@ class MicrovmCommandTests(unittest.TestCase):
     def test_debug_env_prints_commands_and_runs_vm(self) -> None:
         """Print commands in debug mode without replacing the VM run."""
         with tempfile.TemporaryDirectory() as temporary_directory:
-            artifact_dir = Path(temporary_directory)
-            artifacts = agent_microvm.GuestArtifacts(
-                kernel_path=artifact_dir / "vmlinuz-virt",
-                initramfs_path=artifact_dir / "rootfs.cpio",
-                usr_squashfs_path=artifact_dir / "usr.squashfs",
-            )
-            artifacts.kernel_path.write_bytes(b"")
-            artifacts.initramfs_path.write_bytes(b"")
-            artifacts.usr_squashfs_path.write_bytes(b"")
-            artifacts.prepare_marker_path.write_text(
-                f"{agent_microvm.PREPARE_RECIPE_VERSION}\n",
-                encoding="utf-8",
-            )
+            artifacts = agent_microvm.GuestArtifacts(Path(temporary_directory))
 
             with (
                 unittest.mock.patch.dict(
@@ -1736,7 +1453,7 @@ class MicrovmCommandTests(unittest.TestCase):
                     clear=True,
                 ),
                 unittest.mock.patch.object(
-                    agent_microvm, "default_artifacts", return_value=artifacts
+                    agent_microvm, "current_artifacts", return_value=artifacts
                 ),
                 unittest.mock.patch.object(
                     agent_microvm,
@@ -1759,6 +1476,125 @@ class MicrovmCommandTests(unittest.TestCase):
 
             print_commands.assert_called_once()
             run_processes.assert_called_once()
+
+
+class ArtifactCacheTests(unittest.TestCase):
+    """Tests of the cache of guest artifact builds."""
+
+    def setUp(self) -> None:
+        """Point the artifact cache at a temporary directory."""
+        cache_home = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(
+            unittest.mock.patch.dict(
+                os.environ,
+                {"HOME": cache_home, "XDG_CACHE_HOME": cache_home},
+                clear=True,
+            )
+        )
+        self.cache_dir = Path(cache_home).resolve() / "agent-microvm"
+
+    def build(self, name: str) -> None:
+        """Build artifacts holding only their recipe version, in a build directory of that name."""
+        with (
+            unittest.mock.patch.object(
+                agent_microvm, "prepare_guest", side_effect=self.write_recipe_version
+            ),
+            unittest.mock.patch.object(
+                agent_microvm.time, "strftime", return_value=name
+            ),
+        ):
+            agent_microvm.build_artifacts()
+
+    def write_recipe_version(self, artifacts: agent_microvm.GuestArtifacts) -> None:
+        """Mark artifacts as built from the current recipe."""
+        artifacts.prepare_marker_path.write_text(
+            f"{agent_microvm.PREPARE_RECIPE_VERSION}\n", encoding="utf-8"
+        )
+
+    def cache_entries(self) -> set[str]:
+        """Return the names of the cache entries."""
+        return {entry.name for entry in self.cache_dir.iterdir()}
+
+    def test_build_becomes_current_and_keeps_only_previous_build(self) -> None:
+        """Make each new build current, deleting every directory but it and the one it replaces."""
+        for name in ("alpine-v3.98", "build-interrupted"):
+            (self.cache_dir / name).mkdir(parents=True)
+            (self.cache_dir / name / "usr.squashfs").write_bytes(b"")
+        for name in ("build-1", "build-2", "build-3"):
+            self.build(name)
+
+            self.assertEqual(
+                agent_microvm.current_artifacts().build_dir, self.cache_dir / name
+            )
+            self.assertEqual((self.cache_dir / "current").readlink(), Path(name))
+
+        self.assertEqual(self.cache_entries(), {"current", "build-2", "build-3"})
+
+    def test_failed_build_leaves_current_artifacts(self) -> None:
+        """Keep the current artifacts when the next build fails."""
+        self.build("build-1")
+
+        with (
+            unittest.mock.patch.object(
+                agent_microvm, "prepare_guest", side_effect=OSError
+            ),
+            self.assertRaises(OSError),
+        ):
+            agent_microvm.build_artifacts()
+
+        self.assertEqual(
+            agent_microvm.current_artifacts().build_dir, self.cache_dir / "build-1"
+        )
+
+    def test_current_artifacts_exits_without_build(self) -> None:
+        """Exit asking for a build on the host when the cache holds none."""
+        with self.assertRaisesRegex(
+            SystemExit, "Run `agent-microvm --build` on the host"
+        ):
+            agent_microvm.current_artifacts()
+
+    def test_current_artifacts_exits_on_recipe_mismatch(self) -> None:
+        """Exit asking for a build on the host when the current one comes from another recipe."""
+        self.build("build-1")
+
+        with (
+            unittest.mock.patch.object(agent_microvm, "PREPARE_RECIPE_VERSION", 9999),
+            self.assertRaisesRegex(
+                SystemExit, "9999.*Run `agent-microvm --build` on the host"
+            ),
+        ):
+            agent_microvm.current_artifacts()
+
+    def test_run_microvm_leaves_read_only_cache_alone(self) -> None:
+        """Run a VM from a cache the session can not write to."""
+        self.build("build-1")
+        for directory in (self.cache_dir, self.cache_dir / "build-1"):
+            directory.chmod(0o500)
+            self.addCleanup(directory.chmod, 0o700)
+        runtime_dir = self.enterContext(tempfile.TemporaryDirectory())
+
+        with (
+            unittest.mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": runtime_dir}),
+            unittest.mock.patch.object(
+                agent_microvm,
+                "generate_ssh_keypair",
+                return_value=(SSH_PRIVATE_KEY_PATH, PUBLIC_KEY),
+            ),
+            unittest.mock.patch.object(
+                agent_microvm,
+                "resolve_executable",
+                side_effect=(Path("/usr/bin/passt"), Path("/usr/bin/virtiofsd")),
+            ),
+            unittest.mock.patch.object(
+                agent_microvm, "run_processes", return_value=7
+            ) as run_processes,
+        ):
+            self.assertEqual(agent_microvm.run_microvm(()), 7)
+
+        self.assertEqual(
+            run_processes.call_args.kwargs["config"].kernel_path,
+            self.cache_dir / "build-1/vmlinuz-virt",
+        )
 
 
 if __name__ == "__main__":

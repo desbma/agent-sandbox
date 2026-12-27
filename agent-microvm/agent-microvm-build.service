@@ -1,0 +1,22 @@
+[Unit]
+Description=Build of the agent-microvm guest images
+
+[Service]
+Type=oneshot
+ExecStart=%E/agents/skills/agent-microvm/agent-microvm --build
+CacheDirectory=agent-microvm
+TimeoutStartSec=15min
+Restart=on-failure
+RestartSec=15min
+
+BindReadOnlyPaths=%E/agents/skills/agent-microvm
+NoNewPrivileges=true
+PrivateDevices=true
+PrivatePIDs=true
+PrivateTmp=true
+PrivateUsers=true
+ProtectHome=tmpfs
+ProtectSystem=strict
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=mnt user
+SystemCallArchitectures=native

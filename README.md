@@ -1,6 +1,10 @@
+<!-- rumdl-disable MD033 -->
+
 # Agent Sandbox
 
 Opinionated solution for sandboxing coding agents on Linux.
+
+_There are many agent sandboxes, but this one is mine_
 
 ---
 
@@ -8,13 +12,22 @@ Opinionated solution for sandboxing coding agents on Linux.
 
 ---
 
-## Rationale & philosophy
+## Design
 
-The core principle of coding agents involves allowing a stochastic model to run random commands on your system. This is RCE not as a vulnerability, but _by design_.
+### Rationale & philosophy
+
+Coding agents involve allowing a stochastic model to run unpredictable commands on your system: RCE by design. This is not a side effect of how they work, but is the core of their architecture, and what makes them efficient.
 
 Built-in solutions in existing agents either involve a simplistic permission system, that everyone bypasses in practice because of approval fatigue, or internal "security theater" sandboxes that the model can bypass on demand.
 
 Instead of adding complexity like some [other](https://github.com/earendil-works/gondolin) third-party solutions, I think a better approach is to run the agent process inside a constrained environment, using a proven solution, to follow the minimum privilege principle.
+
+### Security model
+
+- **Protected:** the host filesystem. Only the paths the agent needs are exposed, at a fine granularity, each with the least access that works: either read-only, writable with changes not reflected on the host, writable on the host, or not mounted.
+- **Best effort:** reduced kernel attack surface. The agent runs without privileges, in its own namespaces and with minimal device access.
+- **Out of scope:** the files of the local repository, and outbound network filtering, both kept open for agentic efficiency.
+- **Convenience, not security:** isolation between projects, and between agent and user VCS state.
 
 ## Content
 

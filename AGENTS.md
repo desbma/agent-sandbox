@@ -7,6 +7,8 @@ Tooling to run coding agents (Claude Code, Codex, Amp, hax, pi) inside tight, di
 - **`agent-proxy/`**: an optional host-side mitmproxy service giving `gh` access to the GitHub API without the sandbox ever holding the token, and carrying all of the sandbox's HTTP and HTTPS traffic. mitmproxy exposes no hook reaching upstream sockets, so the proxy patches how mitmproxy opens them; only its integration test catches a mitmproxy release that bypasses the patch. The same patch chains them to the host's proxy, as mitmproxy's upstream mode would leave tunnel targets for that proxy to resolve, past the loopback refusal. Plain HTTP requests are instead rewritten for the host's proxy in the `requestheaders` hook, as mitmproxy outside upstream mode chains them through tunnels too, which many proxies refuse to port 80. Its structured data uses named tuples, not dataclasses: mitmproxy runs it unregistered in `sys.modules`, where dataclasses look up their module.
 - **`agent-worker/`**: a launcher starting a coding-agent harness non-interactively, for multi-agent workflows. The harness behavior it relies on was checked against Claude Code 2.1.314, pi 1.4.0 and hax 0.6.1, and can drift with later releases.
 
+Judge security findings against the "Security model" section of `README.md`.
+
 ## Code Style
 
 These conventions apply repository-wide, to test code as much as to main code.

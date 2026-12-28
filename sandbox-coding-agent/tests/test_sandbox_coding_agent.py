@@ -384,6 +384,23 @@ class AgentSpecsTests(unittest.TestCase):
             FAKE_HOME / ".claude.json", [mount.target for mount in spec.mounts]
         )
 
+    def test_claude_env(self) -> None:
+        """Set the variables Claude Code needs in the sandbox."""
+        self.assertEqual(
+            launcher.AGENTS["claude"].env,
+            {
+                "CLAUDE_CONFIG_DIR": str(FAKE_HOME / ".claude"),
+                "CLAUDE_CODE_SANDBOXED": "1",
+                "CLAUDE_CODE_SHELL": "/usr/bin/bash",
+                "DISABLE_AUTOUPDATER": "1",
+                "DISABLE_INSTALLATION_CHECKS": "1",
+            },
+        )
+
+    def test_pi_env(self) -> None:
+        """Start pi in offline mode."""
+        self.assertEqual(launcher.AGENTS["pi"].env, {"PI_OFFLINE": "1"})
+
 
 class SessionTmpfsMountsTests(unittest.TestCase):
     """Tests of the tmpfs mounts hiding agent session history in scratch mode."""
@@ -1385,10 +1402,6 @@ class AgentFilesTests(unittest.TestCase):
 
 class ClaudeMemoryEnvTests(TempDirTestCase):
     """Tests of the Claude memory override keyed on the jj store holder."""
-
-    def test_no_override_outside_jj(self) -> None:
-        """Leave the memory path alone outside a jj repository."""
-        self.assertNotIn(CLAUDE_MEMORY_OVERRIDE, launcher.AGENTS["claude"].env)
 
     @unittest.skipUnless(launcher.JJ_BIN is not None, "jj is not installed")
     def test_override_keyed_on_store_holder(self) -> None:

@@ -31,23 +31,27 @@ class Harness(enum.StrEnum):
     HAX = enum.auto()
 
 
-EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
+class Effort(enum.StrEnum):
+    """Reasoning effort level, from the lowest to the highest."""
+
+    NONE = enum.auto()
+    LOW = enum.auto()
+    MEDIUM = enum.auto()
+    HIGH = enum.auto()
+    XHIGH = enum.auto()
+    MAX = enum.auto()
+
+
 CLAUDE_ALIASES = frozenset({"fable", "haiku", "opus", "sonnet"})
 DEFAULT_PRESET = "full"
-RESTRICTED_PRESET_ARGS = (
-    "--no-skills",
-    "--no-extensions",
-    "--no-memory",
-    "--no-git-context",
-    "--no-mcp",
-)
+RESTRICTED_PRESET_ARGS = ("--no-skills", "--no-extensions")
 MINIMAL_PRESET_ARGS = (
     "--no-instruction-files",
     "--no-system-prompt",
     *RESTRICTED_PRESET_ARGS,
 )
 PRESETS = {
-    "full": ("--no-mcp",),
+    "full": (),
     "standard": ("--tools", "shell,read,write,edit", *RESTRICTED_PRESET_ARGS),
     "read-only": ("--tools", "read,grep,find", *RESTRICTED_PRESET_ARGS),
     "lean": ("--tools", "shell", *MINIMAL_PRESET_ARGS),
@@ -140,22 +144,6 @@ SELECTION_OPTIONS = {
         "Load no pi extension or claude plugin, besides the pi extension supplying requested web tools",
     ),
 }
-# help of each on/off option pair, the option first
-BOOLEAN_OPTIONS = {
-    "instruction-files": (
-        "Load instruction files such as AGENTS.md",
-        "Load no instruction file",
-    ),
-    "memory": (
-        "Enable claude's system prompt addition about auto memory",
-        "Disable claude's system prompt addition about auto memory",
-    ),
-    "git-context": (
-        "Enable claude's system prompt additions for git",
-        "Disable claude's system prompt additions for git",
-    ),
-    "mcp": ("Enable the configured MCP servers", "Disable the configured MCP servers"),
-}
 # directory present only inside a sandbox-coding-agent sandbox
 SANDBOX_DIR = Path("/run/sandbox-coding-agent")
 FORWARDED_SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
@@ -216,16 +204,13 @@ class Request:
     """Harness-independent launch of a task."""
 
     model: str
-    effort: str | None
+    effort: Effort
     harness: Harness | None
     tools: Selection
     skills: Selection
     extensions: Selection
     invoked_skill: str | None
     instruction_files: bool
-    memory: bool
-    git_context: bool
-    mcp: bool
     system_prompt: str | None
     appended_system_prompt: str | None
     max_turns: int | None
@@ -311,7 +296,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model", required=True, help="Claude or GPT model")
     parser.add_argument(
         "--effort",
-        choices=EFFORTS,
+        required=True,
+        type=Effort,
+        choices=list(Effort),
         help="Reasoning effort, raised to the nearest level the harness supports",
     )
     parser.add_argument(
@@ -322,7 +309,7 @@ def build_parser() -> argparse.ArgumentParser:
             [
                 "Arguments to start from, placed before the others:",
                 *(
-                    f"{name}{' (default)' if name == DEFAULT_PRESET else ''}: {' '.join(args)}"
+                    f"{name}{' (default)' if name == DEFAULT_PRESET else ''}: {' '.join(args) or 'none'}"
                     for name, args in PRESETS.items()
                 ),
             ]
@@ -355,14 +342,12 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="NAME",
         help="Skill to invoke, the prompt becoming its arguments",
     )
-    for name, (on_help, off_help) in BOOLEAN_OPTIONS.items():
-        dest = name.replace("-", "_")
-        parser.add_argument(
-            f"--{name}", dest=dest, action="store_true", default=True, help=on_help
-        )
-        parser.add_argument(
-            f"--no-{name}", dest=dest, action="store_false", help=off_help
-        )
+    parser.add_argument(
+        "--instruction-files",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Load instruction files such as AGENTS.md (enabled by default)",
+    )
     parser.add_argument(
         "--system-prompt",
         metavar="TEXT|@FILE",
@@ -579,13 +564,18 @@ def claude_skill_settings(skills: Selection) -> dict[str, object]:
 
 def claude_settings(request: Request, skills: Selection) -> dict[str, object]:
     """Build the claude settings a request implies."""
-    settings: dict[str, object] = {"outputStyle": "default"}
+    effort = Effort.LOW if request.effort is Effort.NONE else request.effort
+    settings: dict[str, object] = {
+        "outputStyle": "default",
+        # set by the user, these variables would override the matching settings and arguments
+        "env": {
+            "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+            "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS": "1",
+            "CLAUDE_CODE_EFFORT_LEVEL": effort,
+        },
+    }
     if not request.instruction_files:
         settings["claudeMdExcludes"] = ["**"]
-    if not request.memory:
-        settings["autoMemoryEnabled"] = False
-    if not request.git_context:
-        settings["includeGitInstructions"] = False
     if skills.names != frozenset():
         settings |= claude_skill_settings(skills)
     return settings | claude_plugin_settings(request.extensions)
@@ -615,13 +605,10 @@ def claude_launch(request: Request, prompt: str) -> Launch:
     skills = with_invoked_skill(request.skills, request.invoked_skill)
     skills = skills.resolve_optional(find_skills(Harness.CLAUDE))
     argv = ["claude", "--model", request.model]
-    if request.effort is not None:
-        argv += ["--effort", "low" if request.effort == "none" else request.effort]
     argv += claude_tool_args(request.tools, skill_tool=skills.names != frozenset())
     if skills.names == frozenset():
         argv.append("--disable-slash-commands")
-    if not request.mcp:
-        argv.append("--strict-mcp-config")
+    argv.append("--strict-mcp-config")
     argv += system_prompt_args(request.system_prompt, request.appended_system_prompt)
     argv += ["--settings", json.dumps(claude_settings(request, skills))]
     if request.max_turns is not None:
@@ -785,15 +772,12 @@ def pi_skill_args(skills: Selection) -> list[str]:
     ]
 
 
-def pi_extension_args(
-    extensions: Selection, found: dict[str, str], *, mcp: bool
-) -> list[str]:
-    """Build the pi arguments loading an extension selection, along with the mcp built-in when MCP is on and extension discovery off."""
+def pi_extension_args(extensions: Selection, found: dict[str, str]) -> list[str]:
+    """Build the pi arguments loading an extension selection."""
     discovery_off, paths = pi_selection(extensions, found, "extension")
     return [
         *(["--no-extensions"] if discovery_off else []),
         *(arg for path in paths for arg in ("-e", path)),
-        *(["-e", "builtin:mcp"] if discovery_off and mcp else []),
     ]
 
 
@@ -819,10 +803,7 @@ def pi_tool_extension_args(request: Request) -> list[str]:
                 f"has no web tool without the {PI_WEB_EXTENSION} extension"
             )
         extensions = extensions.adjust(added=frozenset({PI_WEB_EXTENSION}))
-    return [
-        *pi_tool_args(tools),
-        *pi_extension_args(extensions, found, mcp=request.mcp),
-    ]
+    return [*pi_tool_args(tools), *pi_extension_args(extensions, found)]
 
 
 def pi_launch(request: Request, prompt: str) -> Launch:
@@ -831,15 +812,13 @@ def pi_launch(request: Request, prompt: str) -> Launch:
         raise UnsatisfiableError("has no turn cap")
     if request.context_window is not None:
         raise UnsatisfiableError("has no context window setting")
-    model = f"openai-codex/{request.model}"
-    if request.effort is not None:
-        model += f":{'off' if request.effort == 'none' else request.effort}"
+    effort = "off" if request.effort is Effort.NONE else request.effort
+    model = f"openai-codex/{request.model}:{effort}"
     argv = ["pi", "--model", model, *pi_tool_extension_args(request)]
     argv += pi_skill_args(with_invoked_skill(request.skills, request.invoked_skill))
     if not request.instruction_files:
         argv.append("--no-context-files")
-    if not request.mcp:
-        argv.append("--no-mcp")
+    argv.append("--no-mcp")
     system_prompt = request.system_prompt
     if system_prompt == "":
         system_prompt = PI_PLACEHOLDER_SYSTEM_PROMPT
@@ -904,7 +883,7 @@ def hax_limit_env(request: Request) -> dict[str, str]:
     return env
 
 
-def hax_effort(model: str, effort: str) -> str:
+def hax_effort(model: str, effort: Effort) -> Effort:
     """Raise an effort level to the lowest one hax's catalog gives the model from there up."""
     catalog_path = Path.home() / ".cache/hax/catalog.json"
     if not catalog_path.is_file():
@@ -917,7 +896,8 @@ def hax_effort(model: str, effort: str) -> str:
         for option in models[model]["reasoning_options"]
         if option["type"] == "effort"
     )
-    for level in EFFORTS[EFFORTS.index(effort) :]:
+    efforts = list(Effort)
+    for level in efforts[efforts.index(effort) :]:
         if level in levels:
             return level
     raise UnsatisfiableError(f"has no effort level from {effort} up for {model}")
@@ -925,8 +905,6 @@ def hax_effort(model: str, effort: str) -> str:
 
 def hax_launch(request: Request, prompt: str) -> Launch:
     """Build the hax launch of a request."""
-    if request.mcp:
-        raise UnsatisfiableError("has no MCP support")
     if request.session_id is not None:
         raise UnsatisfiableError("takes no session id")
     if request.extensions.names or request.extensions.added:
@@ -948,14 +926,13 @@ def hax_launch(request: Request, prompt: str) -> Launch:
             "removes all tools only along with skills, instruction files and system prompt"
         )
     env = ({} if raw_mode else hax_environment(request)) | hax_limit_env(request)
-    flags = ["--raw"] if raw_mode else []
+    argv = ["hax", "--raw"] if raw_mode else ["hax"]
     if request.events:
-        flags.append("--json")
+        argv.append("--json")
     if not request.session:
-        flags.append("--no-session")
-    argv = ["hax", *flags, "--provider=codex", f"--model={request.model}"]
-    if request.effort is not None:
-        argv.append(f"--effort={hax_effort(request.model, request.effort)}")
+        argv.append("--no-session")
+    effort = hax_effort(request.model, request.effort)
+    argv += ["--provider=codex", f"--model={request.model}", f"--effort={effort}"]
     if request.invoked_skill is not None:
         (path,) = require_names(
             find_skills(Harness.HAX), [request.invoked_skill], "skill"

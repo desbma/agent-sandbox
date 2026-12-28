@@ -820,7 +820,7 @@ class EnvironmentTests(SandboxTestCase):
     """Tests of environment clearing, setting, and forwarding."""
 
     def test_env_set_cleared_and_forwarded(self) -> None:
-        """Clear host env, set the sandbox env, and forward the allowed vars."""
+        """Clear host env, set the sandbox env, and forward the allowed vars, a forwarded value winning."""
         report = self.run_probe(
             [
                 Op("PS1", OpKind.ENV, "PS1"),
@@ -829,12 +829,12 @@ class EnvironmentTests(SandboxTestCase):
                 Op("TERM", OpKind.ENV, "TERM"),
                 Op("EDITOR", OpKind.ENV, "EDITOR"),
                 Op("HOME", OpKind.ENV, "HOME"),
-                Op("CLAUDE_VISIBLE", OpKind.ENV, "CLAUDE_VISIBLE"),
+                Op("CLAUDE_CODE_SHELL", OpKind.ENV, "CLAUDE_CODE_SHELL"),
                 Op("secret", OpKind.ENV, "SECRET_CANARY"),
                 Op("gh_token", OpKind.ENV, "GH_TOKEN"),
             ],
             agent="claude",
-            extra_env={"SECRET_CANARY": "leak", "CLAUDE_VISIBLE": "yes"},
+            extra_env={"SECRET_CANARY": "leak", "CLAUDE_CODE_SHELL": "/bin/sh"},
         )
 
         self.assertEqual(report["PS1"], "claude-sandbox$ ")
@@ -843,12 +843,12 @@ class EnvironmentTests(SandboxTestCase):
         self.assertEqual(report["TERM"], TEST_TERM)
         self.assertEqual(report["EDITOR"], "true")
         self.assertEqual(report["HOME"], str(self.fixture.home))
-        self.assertEqual(report["CLAUDE_VISIBLE"], "yes")
+        self.assertEqual(report["CLAUDE_CODE_SHELL"], "/bin/sh")
         self.assertIsNone(report["secret"])
         self.assertIsNone(report["gh_token"])
 
-    def test_agent_env_forwarding_follows_provisioned_agents(self) -> None:
-        """Forward the env vars of the provisioned agents only."""
+    def test_agent_env_follows_provisioned_agents(self) -> None:
+        """Set and forward the env vars of the provisioned agents only."""
         self.make_executable(self.fixture.home / ".local/libexec/pi/pi")
         # the launcher holds codex back while its selected profile is empty
         profile = self.fixture.config_home / "codex/auth-pro.json"
@@ -864,6 +864,8 @@ class EnvironmentTests(SandboxTestCase):
                 Op("pi_auth", OpKind.ENV, "SANDBOX_AGENT_PI_AUTH"),
                 Op("claude_auth", OpKind.ENV, "SANDBOX_AGENT_CLAUDE_AUTH"),
                 Op("auth_lookalike", OpKind.ENV, "SANDBOX_AGENT_CODEX_AUTH_EXTRA"),
+                Op("pi_offline", OpKind.ENV, "PI_OFFLINE"),
+                Op("claude_config_dir", OpKind.ENV, "CLAUDE_CONFIG_DIR"),
             ],
             agent="codex",
             extra_env={
@@ -884,6 +886,8 @@ class EnvironmentTests(SandboxTestCase):
         self.assertEqual(report["pi_auth"], "work")
         self.assertIsNone(report["claude_auth"])
         self.assertIsNone(report["auth_lookalike"])
+        self.assertEqual(report["pi_offline"], "1")
+        self.assertIsNone(report["claude_config_dir"])
 
     def test_proxy_routing_when_ca_bundle_present(self) -> None:
         """Route gh through the auth proxy when its CA bundle exists."""

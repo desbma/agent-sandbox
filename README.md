@@ -84,7 +84,6 @@ Example for Claude Code:
 
 ```sh
 #!/bin/sh
-export CLAUDE_CODE_SANDBOXED=1
 exec sandbox-coding-agent /usr/bin/claude --dangerously-skip-permissions "$@"
 ```
 
@@ -181,17 +180,18 @@ systemctl --user enable --now agent-microvm-build.timer
 ### Features
 
 - Starts [Claude Code](https://claude.com/product/claude-code), [hax](https://usehax.dev/) or [Pi](https://pi.dev/) non-interactively: tools run without asking for approval, the prompt comes from the arguments or stdin, and the final answer or JSON event stream goes to stdout
-- One command line for all three harnesses, abstracting away most of their differences, and simpler than any of theirs: presets (`full`, `standard`, `read-only`, `lean`, `bare`) adjusted by arguments for tools, skills, extensions, instruction files, memory, git context, MCP and system prompt
+- One command line for all three harnesses, abstracting away most of their differences, and simpler than any of theirs: presets (`full`, `standard`, `read-only`, `lean`, `bare`) adjusted by arguments for tools, skills, extensions, instruction files and system prompt
+- Trims the context: MCP servers and Claude Code's auto memory, git instructions and custom output styles are always off, whatever the user's configuration, and presets also drop extra tools, skills and extensions, then instruction files and the system prompt, down to a bare model call
 - Picks the harness from the model and the constraints: Anthropic models go to Claude Code, GPT models to hax, or to Pi when hax can not satisfy the request
 - Shows hax's stderr, written on every run, only when it fails
 
 For example:
 
-`agent-worker --preset read-only --tools +web --model opus --no-session --json --invoke-skill security-review -- change.diff`
+`agent-worker --preset read-only --tools +web --model opus --effort high --no-session --json --invoke-skill security-review -- change.diff`
 
 runs:
 
-`echo '/security-review change.diff' | claude --model opus --tools Read,Grep,Glob,WebFetch,WebSearch,Skill --strict-mcp-config --settings '{"outputStyle": "default", "autoMemoryEnabled": false, "includeGitInstructions": false, "disableBundledSkills": true, "skillOverrides": {"agent-microvm": "off", "changelog": "off", "commit-message": "off", "docx": "off", "frontend-design": "off", "pdf": "off", "plugin-authoring": "off", "security-review": "on", "test-writer": "off"}}' --no-session-persistence --output-format stream-json --verbose --permission-mode bypassPermissions -p`
+`echo '/security-review change.diff' | claude --model opus --tools Read,Grep,Glob,WebFetch,WebSearch,Skill --strict-mcp-config --settings '{"outputStyle": "default", "env": {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1", "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS": "1", "CLAUDE_CODE_EFFORT_LEVEL": "high"}, "disableBundledSkills": true, "skillOverrides": {"agent-microvm": "off", "changelog": "off", "commit-message": "off", "docx": "off", "frontend-design": "off", "pdf": "off", "plugin-authoring": "off", "security-review": "on", "test-writer": "off"}}' --no-session-persistence --output-format stream-json --verbose --permission-mode bypassPermissions -p`
 
 ### Requirements
 

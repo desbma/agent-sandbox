@@ -41,6 +41,13 @@ CATALOG = {
     }
 }
 PI_SETTINGS = {"packages": ["npm:pi-web-access"]}
+# settings claude gets whatever the request
+CLAUDE_ENV = {
+    "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+    "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS": "1",
+    "CLAUDE_CODE_EFFORT_LEVEL": "high",
+}
+CLAUDE_SETTINGS = {"outputStyle": "default", "env": CLAUDE_ENV}
 CLAUDE_SKILLS = ("other-skill", "review-judge")
 SHARED_SKILLS = ("review-correctness", "review-readability")
 PROCESS_TIMEOUT_SECONDS = 10.0
@@ -140,16 +147,16 @@ class TranslationTests(FakeHomeTestCase):
         ):
             with self.subTest(value=value):
                 self.assert_launch(
-                    f"--preset bare --model gpt-6-luna --context-window {value} -- PROMPT",
-                    argv="hax --raw --provider=codex --model=gpt-6-luna -p",
+                    f"--preset bare --model gpt-6-luna --effort high --context-window {value} -- PROMPT",
+                    argv="hax --raw --provider=codex --model=gpt-6-luna --effort=high -p",
                     env={"HAX_CONTEXT_LIMIT": tokens},
                 )
 
     def test_non_raw_hax_limits(self) -> None:
         """Preserve both limits alongside a non-raw hax tool selection."""
         self.assert_launch(
-            "--model gpt-6-luna --tools -subagent --max-turns 3 --context-window 872k -- PROMPT",
-            argv="hax --provider=codex --model=gpt-6-luna -p",
+            "--model gpt-6-luna --effort high --tools -subagent --max-turns 3 --context-window 872k -- PROMPT",
+            argv="hax --provider=codex --model=gpt-6-luna --effort=high -p",
             env={
                 "HAX_NO_SUBAGENTS": "1",
                 "HAX_MAX_TURNS": "3",
@@ -173,18 +180,18 @@ class TranslationTests(FakeHomeTestCase):
         """Pass an empty appendix with a system prompt replaced or removed without one."""
         for command, argv, env in (
             (
-                "--harness pi --model gpt-6.1-sol --system-prompt SYSTEM",
-                "pi --model openai-codex/gpt-6.1-sol --no-mcp --system-prompt SYSTEM --append-system-prompt '' -p",
+                "--harness pi --model gpt-6.1-sol --effort high --system-prompt SYSTEM",
+                "pi --model openai-codex/gpt-6.1-sol:high --no-mcp --system-prompt SYSTEM --append-system-prompt '' -p",
                 {},
             ),
             (
-                "--model gpt-6-luna --system-prompt SYSTEM",
-                "hax --provider=codex --model=gpt-6-luna -p",
+                "--model gpt-6-luna --effort high --system-prompt SYSTEM",
+                "hax --provider=codex --model=gpt-6-luna --effort=high -p",
                 {"HAX_SYSTEM_PROMPT": "SYSTEM", "HAX_SYSTEM_PROMPT_APPEND": ""},
             ),
             (
-                "--model gpt-6-luna --no-system-prompt",
-                "hax --provider=codex --model=gpt-6-luna -p",
+                "--model gpt-6-luna --effort high --no-system-prompt",
+                "hax --provider=codex --model=gpt-6-luna --effort=high -p",
                 {"HAX_SYSTEM_PROMPT": "", "HAX_SYSTEM_PROMPT_APPEND": ""},
             ),
         ):
@@ -197,12 +204,12 @@ class TranslationTests(FakeHomeTestCase):
             with self.subTest(appended=appended):
                 quoted = shlex.quote(appended)
                 self.assert_launch(
-                    f"--harness pi --model gpt-6.1-sol --append-system-prompt {quoted} -- PROMPT",
-                    argv=f"pi --model openai-codex/gpt-6.1-sol --no-mcp --append-system-prompt {quoted} -p",
+                    f"--harness pi --model gpt-6.1-sol --effort high --append-system-prompt {quoted} -- PROMPT",
+                    argv=f"pi --model openai-codex/gpt-6.1-sol:high --no-mcp --append-system-prompt {quoted} -p",
                 )
                 self.assert_launch(
-                    f"--model gpt-6-luna --append-system-prompt {quoted} -- PROMPT",
-                    argv="hax --provider=codex --model=gpt-6-luna -p",
+                    f"--model gpt-6-luna --effort high --append-system-prompt {quoted} -- PROMPT",
+                    argv="hax --provider=codex --model=gpt-6-luna --effort=high -p",
                     env={"HAX_SYSTEM_PROMPT_APPEND": appended},
                 )
 
@@ -232,24 +239,24 @@ class TranslationTests(FakeHomeTestCase):
     def test_standard_claude(self) -> None:
         """Give claude the shell and file tools, keeping its system prompt and instruction files."""
         self.assert_launch(
-            "--preset standard --model opus -- PROMPT",
-            argv="""claude --model opus --tools Bash,Read,Write,Edit --disable-slash-commands --strict-mcp-config --settings '{"outputStyle": "default", "autoMemoryEnabled": false, "includeGitInstructions": false}' --permission-mode bypassPermissions -p""",
+            "--preset standard --model opus --effort high -- PROMPT",
+            argv=f"claude --model opus --tools Bash,Read,Write,Edit --disable-slash-commands --strict-mcp-config --settings {shlex.quote(json.dumps(CLAUDE_SETTINGS))} --permission-mode bypassPermissions -p",
         )
 
-    def test_claude_default_output_style(self) -> None:
-        """Give claude its default output style whatever the preset."""
+    def test_claude_fixed_context(self) -> None:
+        """Keep the same context restrictions on claude, whatever the preset."""
         for preset in agent_worker.PRESETS:
             with self.subTest(preset=preset):
-                self.assertEqual(
-                    claude_settings(f"--preset {preset} --model opus")["outputStyle"],
-                    "default",
-                )
+                command = f"--preset {preset} --model opus --effort high"
+                settings = claude_settings(command)
+                self.assertEqual(settings | CLAUDE_SETTINGS, settings)
+                self.assertIn("--strict-mcp-config", launch(command).argv)
 
     def test_session_id_runs_pi(self) -> None:
         """Run on pi a GPT request naming its session, hax taking no session id."""
         self.assert_launch(
-            "--model gpt-6.1-sol --session-id 3f2c5a0e-8d1b-4c6e-9a7f-1b2d3e4f5a6b -- PROMPT",
-            argv="pi --model openai-codex/gpt-6.1-sol --no-mcp --session-id 3f2c5a0e-8d1b-4c6e-9a7f-1b2d3e4f5a6b -p",
+            "--model gpt-6.1-sol --effort high --session-id 3f2c5a0e-8d1b-4c6e-9a7f-1b2d3e4f5a6b -- PROMPT",
+            argv="pi --model openai-codex/gpt-6.1-sol:high --no-mcp --session-id 3f2c5a0e-8d1b-4c6e-9a7f-1b2d3e4f5a6b -p",
         )
 
     def test_bare_gpt_keeping_context_runs_pi(self) -> None:
@@ -262,28 +269,23 @@ class TranslationTests(FakeHomeTestCase):
             "--append-system-prompt TEXT",
         ):
             with self.subTest(option=option):
-                command = f"--preset bare --model gpt-6-luna {option}"
+                command = f"--preset bare --model gpt-6-luna --effort high {option}"
                 self.assertEqual(launch(command).argv[0], "pi")
 
-    def test_hax_constraints_fall_back_to_pi(self) -> None:
-        """Run on pi a GPT request removing a tool hax always has, or keeping MCP servers."""
-        for option, argv in (
-            (
-                "--tools -read",
-                "pi --model openai-codex/gpt-6-luna --exclude-tools read --no-mcp -p",
+    def test_removal_of_hax_fixed_tool_runs_pi(self) -> None:
+        """Run on pi a GPT request removing a tool hax always has."""
+        self.assertEqual(
+            launch("--model gpt-6-luna --effort high --tools -read").argv,
+            shlex.split(
+                "pi --model openai-codex/gpt-6-luna:high --exclude-tools read --no-mcp -p"
             ),
-            ("--mcp", "pi --model openai-codex/gpt-6-luna -p"),
-        ):
-            with self.subTest(option=option):
-                self.assertEqual(
-                    launch(f"--model gpt-6-luna {option}").argv, shlex.split(argv)
-                )
+        )
 
     def test_hax_context_through_environment(self) -> None:
         """Give hax its tool list, skills, instruction files and system prompt through its environment, and the invoked skill by path."""
         self.assert_launch(
-            "--model gpt-6-luna --tools shell,read,write,edit --no-skills --no-instruction-files --system-prompt SYSTEM --append-system-prompt APPENDED --invoke-skill review-correctness -- ARGS",
-            argv="hax --provider=codex --model=gpt-6-luna -p",
+            "--model gpt-6-luna --effort high --tools shell,read,write,edit --no-skills --no-instruction-files --system-prompt SYSTEM --append-system-prompt APPENDED --invoke-skill review-correctness -- ARGS",
+            argv="hax --provider=codex --model=gpt-6-luna --effort=high -p",
             env={
                 "HAX_NO_TASKS": "1",
                 "HAX_NO_SUBAGENTS": "1",
@@ -318,11 +320,11 @@ class TranslationTests(FakeHomeTestCase):
     def test_full_gpt_skill_runs_pi(self) -> None:
         """Load the invoked skill by path on pi, along with the skills pi discovers."""
         self.assert_launch(
-            "--harness pi --model gpt-6.1-sol --invoke-skill review-correctness -- ARGS",
+            "--harness pi --model gpt-6.1-sol --effort high --invoke-skill review-correctness -- ARGS",
             argv=[
                 "pi",
                 "--model",
-                "openai-codex/gpt-6.1-sol",
+                "openai-codex/gpt-6.1-sol:high",
                 "--skill",
                 str(self.home / ".agents/skills/review-correctness"),
                 "--no-mcp",
@@ -336,11 +338,11 @@ class TranslationTests(FakeHomeTestCase):
         for option in ("--skills review-readability", "--skills -review-correctness"):
             with self.subTest(option=option):
                 self.assertEqual(
-                    launch(f"--model gpt-6-luna {option}").argv,
+                    launch(f"--model gpt-6-luna --effort high {option}").argv,
                     [
                         "pi",
                         "--model",
-                        "openai-codex/gpt-6-luna",
+                        "openai-codex/gpt-6-luna:high",
                         "--no-skills",
                         "--skill",
                         str(self.home / ".agents/skills/review-readability"),
@@ -355,11 +357,11 @@ class TranslationTests(FakeHomeTestCase):
         skill.mkdir(parents=True)
         (skill / "SKILL.md").write_text("# pi-skill\n")
         self.assert_launch(
-            "--model gpt-6-luna --invoke-skill pi-skill -- ARGS",
+            "--model gpt-6-luna --effort high --invoke-skill pi-skill -- ARGS",
             argv=[
                 "pi",
                 "--model",
-                "openai-codex/gpt-6-luna",
+                "openai-codex/gpt-6-luna:high",
                 "--skill",
                 "~/.pi/agent/skills/pi-skill",
                 "--no-mcp",
@@ -371,23 +373,27 @@ class TranslationTests(FakeHomeTestCase):
     def test_read_only_claude_skill(self) -> None:
         """Turn on the invoked claude skill and off every other, and invoke it through the prompt."""
         self.assert_launch(
-            "--preset read-only --model claude-fable-5-1 --effort xhigh --no-system-prompt --invoke-skill review-judge -- PROMPT",
+            "--preset read-only --model claude-fable-5-1 --effort high --no-system-prompt --invoke-skill review-judge -- PROMPT",
             argv=[
                 "claude",
                 "--model",
                 "claude-fable-5-1",
-                "--effort",
-                "xhigh",
                 "--tools",
                 "Read,Grep,Glob,Skill",
                 "--strict-mcp-config",
                 "--system-prompt",
                 "",
                 "--settings",
-                (
-                    '{"outputStyle": "default", "autoMemoryEnabled": false, "includeGitInstructions": false, '
-                    '"disableBundledSkills": true, "skillOverrides": '
-                    '{"other-skill": "off", "plugin-authoring": "off", "review-judge": "on"}}'
+                json.dumps(
+                    CLAUDE_SETTINGS
+                    | {
+                        "disableBundledSkills": True,
+                        "skillOverrides": {
+                            "other-skill": "off",
+                            "plugin-authoring": "off",
+                            "review-judge": "on",
+                        },
+                    }
                 ),
                 "--permission-mode",
                 "bypassPermissions",
@@ -399,14 +405,17 @@ class TranslationTests(FakeHomeTestCase):
     def test_claude_skill_adjustments(self) -> None:
         """Turn added claude skills on and removed ones off, leaving the others as they are."""
         self.assert_launch(
-            "--model opus --skills +other-skill,-review-judge -- PROMPT",
+            "--model opus --effort high --skills +other-skill,-review-judge -- PROMPT",
             argv=[
                 "claude",
                 "--model",
                 "opus",
                 "--strict-mcp-config",
                 "--settings",
-                '{"outputStyle": "default", "skillOverrides": {"other-skill": "on", "review-judge": "off"}}',
+                json.dumps(
+                    CLAUDE_SETTINGS
+                    | {"skillOverrides": {"other-skill": "on", "review-judge": "off"}}
+                ),
                 "--permission-mode",
                 "bypassPermissions",
                 "-p",
@@ -415,9 +424,12 @@ class TranslationTests(FakeHomeTestCase):
 
     def test_claude_request_options(self) -> None:
         """Pass claude the options a request sets, effort none becoming low."""
+        settings = CLAUDE_SETTINGS | {
+            "env": CLAUDE_ENV | {"CLAUDE_CODE_EFFORT_LEVEL": "low"}
+        }
         self.assert_launch(
-            "--model opus --effort none --mcp --system-prompt SYSTEM --max-turns 3 --no-session --json -- PROMPT",
-            argv="""claude --model opus --effort low --system-prompt SYSTEM --settings '{"outputStyle": "default"}' --max-turns 3 --no-session-persistence --output-format stream-json --verbose --permission-mode bypassPermissions -p""",
+            "--model opus --effort none --system-prompt SYSTEM --max-turns 3 --no-session --json -- PROMPT",
+            argv=f"claude --model opus --strict-mcp-config --system-prompt SYSTEM --settings {shlex.quote(json.dumps(settings))} --max-turns 3 --no-session-persistence --output-format stream-json --verbose --permission-mode bypassPermissions -p",
         )
 
     def test_hax_effort_raised_to_model_level(self) -> None:
@@ -439,14 +451,18 @@ class TranslationTests(FakeHomeTestCase):
     def test_missing_harness_skipped(self) -> None:
         """Run on pi when hax is not installed."""
         (self.bin_dir / "hax").unlink()
-        self.assertEqual(launch("--preset bare --model gpt-6-luna").argv[0], "pi")
+        self.assertEqual(
+            launch("--preset bare --model gpt-6-luna --effort high").argv[0], "pi"
+        )
 
     def test_adjustment_of_preset_tool_list(self) -> None:
         """Add a tool to the list of a preset."""
         self.assertEqual(
-            launch("--preset read-only --tools +web --model gpt-6.1-sol").argv,
+            launch(
+                "--preset read-only --tools +web --model gpt-6.1-sol --effort high"
+            ).argv,
             shlex.split(
-                "pi --model openai-codex/gpt-6.1-sol --tools read,grep,find,ls,web_search,fetch_content,get_search_content,source_check --no-extensions -e ~/.pi/agent/npm/node_modules/pi-web-access --no-skills --no-mcp -p"
+                "pi --model openai-codex/gpt-6.1-sol:high --tools read,grep,find,ls,web_search,fetch_content,get_search_content,source_check --no-extensions -e ~/.pi/agent/npm/node_modules/pi-web-access --no-skills --no-mcp -p"
             ),
         )
 
@@ -454,20 +470,20 @@ class TranslationTests(FakeHomeTestCase):
         """Remove tools from a harness's own set, along with an addition, and from a preset list."""
         for command, argv in (
             (
-                "--model opus --tools -shell",
-                """claude --model opus --disallowedTools Bash --strict-mcp-config --settings '{"outputStyle": "default"}' --permission-mode bypassPermissions -p""",
+                "--model opus --effort high --tools -shell",
+                f"claude --model opus --disallowedTools Bash --strict-mcp-config --settings {shlex.quote(json.dumps(CLAUDE_SETTINGS))} --permission-mode bypassPermissions -p",
             ),
             (
-                "--model gpt-6.1-sol --tools +grep,-shell",
-                "pi --model openai-codex/gpt-6.1-sol --tools +grep --exclude-tools bash --no-mcp -p",
+                "--model gpt-6.1-sol --effort high --tools +grep,-shell",
+                "pi --model openai-codex/gpt-6.1-sol:high --tools +grep --exclude-tools bash --no-mcp -p",
             ),
             (
-                "--harness pi --model gpt-6.1-sol --tools -web",
-                "pi --model openai-codex/gpt-6.1-sol --exclude-tools web_search,fetch_content,get_search_content,source_check --no-mcp -p",
+                "--harness pi --model gpt-6.1-sol --effort high --tools -web",
+                "pi --model openai-codex/gpt-6.1-sol:high --exclude-tools web_search,fetch_content,get_search_content,source_check --no-mcp -p",
             ),
             (
-                "--preset read-only --tools -read --model gpt-6.1-sol",
-                "pi --model openai-codex/gpt-6.1-sol --tools grep,find,ls --no-extensions --no-skills --no-mcp -p",
+                "--preset read-only --tools -read --model gpt-6.1-sol --effort high",
+                "pi --model openai-codex/gpt-6.1-sol:high --tools grep,find,ls --no-extensions --no-skills --no-mcp -p",
             ),
         ):
             with self.subTest(command=command):
@@ -477,7 +493,7 @@ class TranslationTests(FakeHomeTestCase):
         """Refuse web tools on pi when its settings do not install the package providing them."""
         (self.pi_dir / "agent/settings.json").unlink()
         self.assert_refusal(
-            "--preset read-only --tools +web --model gpt-6.1-sol",
+            "--preset read-only --tools +web --model gpt-6.1-sol --effort high",
             "No harness can satisfy the request:\n"
             "  hax: takes no tool list but shell,read,write,edit, with or without subagent\n"
             "  pi: has no web tool without the pi-web-access extension",
@@ -486,18 +502,20 @@ class TranslationTests(FakeHomeTestCase):
     def test_pi_lacking_tool(self) -> None:
         """Refuse adding a tool pi lacks, and ignore its removal."""
         self.assertEqual(
-            launch("--harness pi --model gpt-6.1-sol --tools -subagent").argv,
-            shlex.split("pi --model openai-codex/gpt-6.1-sol --no-mcp -p"),
+            launch(
+                "--harness pi --model gpt-6.1-sol --effort high --tools -subagent"
+            ).argv,
+            shlex.split("pi --model openai-codex/gpt-6.1-sol:high --no-mcp -p"),
         )
         self.assert_refusal(
-            "--harness pi --model gpt-6.1-sol --tools +subagent",
+            "--harness pi --model gpt-6.1-sol --effort high --tools +subagent",
             "No harness can satisfy the request:\n  pi: has no subagent tool",
         )
 
     def test_addition_to_claude_own_tools(self) -> None:
         """Spell out the tools claude enables on its own when adding one to them."""
         self.assertEqual(
-            launch("--model opus --tools +grep").argv,
+            launch("--model opus --effort high --tools +grep").argv,
             [
                 "claude",
                 "--model",
@@ -506,7 +524,7 @@ class TranslationTests(FakeHomeTestCase):
                 ",".join([*agent_worker.CLAUDE_OWN_TOOLS, "Grep", "Skill"]),
                 "--strict-mcp-config",
                 "--settings",
-                '{"outputStyle": "default"}',
+                json.dumps(CLAUDE_SETTINGS),
                 "--permission-mode",
                 "bypassPermissions",
                 "-p",
@@ -519,44 +537,53 @@ class TranslationTests(FakeHomeTestCase):
         skill.mkdir(parents=True)
         (skill / "SKILL.md").write_text("# pi-only\n")
         for optional, equivalent in (
-            ("--model opus --tools ?grep", "--model opus --tools +grep"),
             (
-                "--model gpt-6-luna --tools ?web,?subagent",
-                "--model gpt-6-luna --tools +subagent",
+                "--model opus --effort high --tools ?grep",
+                "--model opus --effort high --tools +grep",
             ),
             (
-                "--harness pi --model gpt-6.1-sol --tools ?grep,?subagent",
-                "--harness pi --model gpt-6.1-sol --tools +grep",
+                "--model gpt-6-luna --effort high --tools ?web,?subagent",
+                "--model gpt-6-luna --effort high --tools +subagent",
             ),
             (
-                "--preset read-only --tools ?web --model gpt-6.1-sol",
-                "--preset read-only --tools +web --model gpt-6.1-sol",
+                "--harness pi --model gpt-6.1-sol --effort high --tools ?grep,?subagent",
+                "--harness pi --model gpt-6.1-sol --effort high --tools +grep",
             ),
             (
-                "--preset bare --model gpt-6-luna --tools ?shell",
-                "--preset bare --model gpt-6-luna --tools +shell",
+                "--preset read-only --tools ?web --model gpt-6.1-sol --effort high",
+                "--preset read-only --tools +web --model gpt-6.1-sol --effort high",
             ),
             (
-                "--preset bare --model gpt-6-luna --tools ?shell,?read,?write,?edit",
-                "--preset bare --model gpt-6-luna --tools +shell,+read,+write,+edit",
+                "--preset bare --model gpt-6-luna --effort high --tools ?shell",
+                "--preset bare --model gpt-6-luna --effort high --tools +shell",
             ),
             (
-                "--preset bare --model gpt-6-luna --skills ?review-correctness",
-                "--preset bare --model gpt-6-luna --skills +review-correctness",
+                "--preset bare --model gpt-6-luna --effort high --tools ?shell,?read,?write,?edit",
+                "--preset bare --model gpt-6-luna --effort high --tools +shell,+read,+write,+edit",
             ),
             (
-                "--model opus --skills ?other-skill,?missing-skill",
-                "--model opus --skills +other-skill",
-            ),
-            ("--model gpt-6-luna --skills ?missing-skill", "--model gpt-6-luna"),
-            ("--model gpt-6-luna --skills ?pi-only", "--model gpt-6-luna"),
-            (
-                "--model gpt-6-luna --tools -read --skills ?pi-only",
-                "--model gpt-6-luna --tools -read --skills +pi-only",
+                "--preset bare --model gpt-6-luna --effort high --skills ?review-correctness",
+                "--preset bare --model gpt-6-luna --effort high --skills +review-correctness",
             ),
             (
-                "--preset lean --model gpt-6.1-sol --skills ?review-correctness,?missing-skill",
-                "--preset lean --model gpt-6.1-sol --skills +review-correctness",
+                "--model opus --effort high --skills ?other-skill,?missing-skill",
+                "--model opus --effort high --skills +other-skill",
+            ),
+            (
+                "--model gpt-6-luna --effort high --skills ?missing-skill",
+                "--model gpt-6-luna --effort high",
+            ),
+            (
+                "--model gpt-6-luna --effort high --skills ?pi-only",
+                "--model gpt-6-luna --effort high",
+            ),
+            (
+                "--model gpt-6-luna --effort high --tools -read --skills ?pi-only",
+                "--model gpt-6-luna --effort high --tools -read --skills +pi-only",
+            ),
+            (
+                "--preset lean --model gpt-6.1-sol --effort high --skills ?review-correctness,?missing-skill",
+                "--preset lean --model gpt-6.1-sol --effort high --skills +review-correctness",
             ),
         ):
             with self.subTest(optional=optional):
@@ -579,8 +606,12 @@ class TranslationTests(FakeHomeTestCase):
                 else:
                     settings.write_text(json.dumps(content))
                 self.assertEqual(
-                    launch("--preset lean --tools ?grep,?web --model gpt-6.1-sol"),
-                    launch("--preset lean --tools +grep --model gpt-6.1-sol"),
+                    launch(
+                        "--preset lean --tools ?grep,?web --model gpt-6.1-sol --effort high"
+                    ),
+                    launch(
+                        "--preset lean --tools +grep --model gpt-6.1-sol --effort high"
+                    ),
                 )
 
     def test_pi_web_package_settings(self) -> None:
@@ -594,8 +625,12 @@ class TranslationTests(FakeHomeTestCase):
             with self.subTest(content=content):
                 settings.write_text(content)
                 self.assertEqual(
-                    launch("--preset read-only --tools ?web --model gpt-6.1-sol"),
-                    launch("--preset read-only --tools +web --model gpt-6.1-sol"),
+                    launch(
+                        "--preset read-only --tools ?web --model gpt-6.1-sol --effort high"
+                    ),
+                    launch(
+                        "--preset read-only --tools +web --model gpt-6.1-sol --effort high"
+                    ),
                 )
 
     def test_pi_scoped_npm_package(self) -> None:
@@ -608,15 +643,15 @@ class TranslationTests(FakeHomeTestCase):
                 )
                 self.assertEqual(
                     launch(
-                        "--harness pi --model gpt-6.1-sol --extensions +@scope/probe"
+                        "--harness pi --model gpt-6.1-sol --effort high --extensions +@scope/probe"
                     ).argv,
                     shlex.split(
-                        "pi --model openai-codex/gpt-6.1-sol -e ~/.pi/agent/npm/node_modules/@scope/probe --no-mcp -p"
+                        "pi --model openai-codex/gpt-6.1-sol:high -e ~/.pi/agent/npm/node_modules/@scope/probe --no-mcp -p"
                     ),
                 )
 
     def test_pi_extension_selection(self) -> None:
-        """Load pi extensions by path in pi's view, on top of those pi loads or alone, mcp following the MCP option."""
+        """Load pi extensions by path in pi's view, on top of those pi loads or alone."""
         extensions = self.pi_dir / "agent/extensions"
         (extensions / "tools").mkdir(parents=True)
         (extensions / "tools/index.ts").write_text("")
@@ -631,8 +666,8 @@ class TranslationTests(FakeHomeTestCase):
                 f"--no-extensions -e builtin:codemode -e builtin:llama.cpp -e {web} -e builtin:tool-search -e ~/.pi/agent/extensions/tools --no-mcp",
             ),
             (
-                "--preset standard --extensions +tools --mcp",
-                "--tools bash,read,write,edit --no-extensions -e ~/.pi/agent/extensions/tools -e builtin:mcp --no-skills",
+                "--preset standard --extensions +tools",
+                "--tools bash,read,write,edit --no-extensions -e ~/.pi/agent/extensions/tools --no-skills --no-mcp",
             ),
             ("--no-extensions", "--no-extensions --no-mcp"),
             (
@@ -642,8 +677,10 @@ class TranslationTests(FakeHomeTestCase):
         ):
             with self.subTest(options=options):
                 self.assertEqual(
-                    launch(f"--harness pi --model gpt-6.1-sol {options}").argv,
-                    shlex.split(f"pi --model openai-codex/gpt-6.1-sol {args} -p"),
+                    launch(
+                        f"--harness pi --model gpt-6.1-sol --effort high {options}"
+                    ).argv,
+                    shlex.split(f"pi --model openai-codex/gpt-6.1-sol:high {args} -p"),
                 )
 
     def test_pi_web_tools_load_their_extension(self) -> None:
@@ -661,9 +698,11 @@ class TranslationTests(FakeHomeTestCase):
         ):
             with self.subTest(options=options):
                 self.assertEqual(
-                    launch(f"--harness pi --model gpt-6.1-sol {options}").argv,
+                    launch(
+                        f"--harness pi --model gpt-6.1-sol --effort high {options}"
+                    ).argv,
                     shlex.split(
-                        f"pi --model openai-codex/gpt-6.1-sol {args} --no-mcp -p"
+                        f"pi --model openai-codex/gpt-6.1-sol:high {args} --no-mcp -p"
                     ),
                 )
 
@@ -722,7 +761,7 @@ class TranslationTests(FakeHomeTestCase):
             with self.subTest(settings=settings, selection=selection):
                 (self.pi_dir / "agent/settings.json").write_text(json.dumps(settings))
                 self.assert_refusal(
-                    f"--harness pi --model gpt-6.1-sol --extensions {selection}",
+                    f"--harness pi --model gpt-6.1-sol --effort high --extensions {selection}",
                     f"No harness can satisfy the request:\n  pi: {refusal}",
                 )
 
@@ -774,7 +813,7 @@ class TranslationTests(FakeHomeTestCase):
                 ),
             ):
                 self.assert_refusal(
-                    "--harness pi --model gpt-6.1-sol --extensions -codemode",
+                    "--harness pi --model gpt-6.1-sol --effort high --extensions -codemode",
                     f"No harness can satisfy the request:\n  pi: {refusal}",
                 )
 
@@ -786,7 +825,10 @@ class TranslationTests(FakeHomeTestCase):
         for options in ("", "--no-extensions", "--tools -web"):
             with self.subTest(options=options):
                 self.assertEqual(
-                    launch(f"--harness pi --model gpt-6.1-sol {options}").argv[0], "pi"
+                    launch(
+                        f"--harness pi --model gpt-6.1-sol --effort high {options}"
+                    ).argv[0],
+                    "pi",
                 )
 
     def test_hax_has_no_extensions(self) -> None:
@@ -802,7 +844,8 @@ class TranslationTests(FakeHomeTestCase):
         ):
             with self.subTest(options=options):
                 self.assertEqual(
-                    launch(f"--model gpt-6-luna {options}").argv[0], harness
+                    launch(f"--model gpt-6-luna --effort high {options}").argv[0],
+                    harness,
                 )
 
     def test_claude_plugin_selection(self) -> None:
@@ -823,12 +866,16 @@ class TranslationTests(FakeHomeTestCase):
         ):
             with self.subTest(options=options):
                 self.assertEqual(
-                    claude_settings(f"--model opus {options}")["enabledPlugins"],
+                    claude_settings(f"--model opus --effort high {options}")[
+                        "enabledPlugins"
+                    ],
                     enabled,
                 )
-        self.assertNotIn("enabledPlugins", claude_settings("--model opus"))
+        self.assertNotIn(
+            "enabledPlugins", claude_settings("--model opus --effort high")
+        )
         self.assert_refusal(
-            "--model opus --extensions +missing@mp",
+            "--model opus --effort high --extensions +missing@mp",
             "No harness can satisfy the request:\n  claude: has no plugin missing@mp",
         )
 
@@ -839,12 +886,12 @@ class TranslationTests(FakeHomeTestCase):
         (skill / "SKILL.md").write_text("# fallback-skill\n")
         self.assertEqual(
             launch(
-                "--preset standard --skills fallback-skill --model gpt-6.1-sol"
+                "--preset standard --skills fallback-skill --model gpt-6.1-sol --effort high"
             ).argv,
             [
                 "pi",
                 "--model",
-                "openai-codex/gpt-6.1-sol",
+                "openai-codex/gpt-6.1-sol:high",
                 "--tools",
                 "bash,read,write,edit",
                 "--no-extensions",
@@ -876,7 +923,7 @@ class TranslationTests(FakeHomeTestCase):
     def test_caller_arguments_override_preset(self) -> None:
         """Let the caller's arguments win over those a preset implies."""
         self.assert_launch(
-            "--preset bare --memory --auth work --model sonnet",
+            "--preset bare --system-prompt SYSTEM --auth work --model sonnet --effort high",
             argv=[
                 "claude",
                 "--model",
@@ -886,9 +933,9 @@ class TranslationTests(FakeHomeTestCase):
                 "--disable-slash-commands",
                 "--strict-mcp-config",
                 "--system-prompt",
-                "",
+                "SYSTEM",
                 "--settings",
-                '{"outputStyle": "default", "claudeMdExcludes": ["**"], "includeGitInstructions": false}',
+                json.dumps(CLAUDE_SETTINGS | {"claudeMdExcludes": ["**"]}),
                 "--permission-mode",
                 "bypassPermissions",
                 "-p",
@@ -902,11 +949,11 @@ class TranslationTests(FakeHomeTestCase):
         self.sandbox_dir.mkdir()
         with unittest.mock.patch.dict(os.environ, {"SANDBOX_AGENT_CLAUDE_AUTH": "pro"}):
             self.assertEqual(
-                launch("--model opus --auth pro").env,
+                launch("--model opus --effort high --auth pro").env,
                 {"SANDBOX_AGENT_CLAUDE_AUTH": "pro"},
             )
             self.assert_refusal(
-                "--model opus --auth work",
+                "--model opus --effort high --auth work",
                 "No harness can satisfy the request:\n"
                 "  claude: cannot switch from the auth profile its sandbox mounted, pro",
             )
@@ -918,7 +965,14 @@ class TranslationTests(FakeHomeTestCase):
         os.write(write_end, b"SYSTEM")
         os.close(write_end)
         request = agent_worker.parse_request(
-            ["--model", "opus", "--system-prompt", f"@/dev/fd/{read_end}"]
+            [
+                "--model",
+                "opus",
+                "--effort",
+                "high",
+                "--system-prompt",
+                f"@/dev/fd/{read_end}",
+            ]
         )
         self.assertEqual(request.system_prompt, "SYSTEM")
 
@@ -941,6 +995,20 @@ class TranslationTests(FakeHomeTestCase):
             with self.subTest(option=option):
                 stderr = io.StringIO()
                 with self.assertRaises(SystemExit), contextlib.redirect_stderr(stderr):
+                    agent_worker.parse_request(
+                        shlex.split(f"--model opus --effort high {option}")
+                    )
+                self.assertIn(message, stderr.getvalue())
+
+    def test_missing_or_unknown_effort_rejected(self) -> None:
+        """Reject a command line without --effort, or giving it an unknown level."""
+        for option, message in (
+            ("", "the following arguments are required: --effort"),
+            ("--effort unknown", "argument --effort: invalid Effort value: 'unknown'"),
+        ):
+            with self.subTest(option=option):
+                stderr = io.StringIO()
+                with self.assertRaises(SystemExit), contextlib.redirect_stderr(stderr):
                     agent_worker.parse_request(shlex.split(f"--model opus {option}"))
                 self.assertIn(message, stderr.getvalue())
 
@@ -951,7 +1019,13 @@ class TranslationTests(FakeHomeTestCase):
                 stderr = io.StringIO()
                 with self.assertRaises(SystemExit), contextlib.redirect_stderr(stderr):
                     agent_worker.parse_request(
-                        ["--model", "gpt-6-luna", f"--context-window={value}"]
+                        [
+                            "--model",
+                            "gpt-6-luna",
+                            "--effort",
+                            "high",
+                            f"--context-window={value}",
+                        ]
                     )
                 self.assertIn(
                     f"argument --context-window: Invalid token count: {value}",
@@ -995,27 +1069,28 @@ class TranslationTests(FakeHomeTestCase):
         ):
             with self.subTest(options=options):
                 request = agent_worker.parse_request(
-                    shlex.split(f"--model opus {options}")
+                    shlex.split(f"--model opus --effort high {options}")
                 )
                 self.assertEqual(request.tools, expected)
 
     def test_unknown_model_rejected(self) -> None:
         """Refuse a model of no known family."""
         self.assert_refusal(
-            "--model unsupported-model", "Unknown model family: unsupported-model"
+            "--model unsupported-model --effort high",
+            "Unknown model family: unsupported-model",
         )
 
     def test_incompatible_harness_refused(self) -> None:
         """Refuse a forced harness that does not run the model."""
         self.assert_refusal(
-            "--model gpt-6-luna --harness claude",
+            "--model gpt-6-luna --effort high --harness claude",
             "Harness claude does not run gpt-6-luna",
         )
 
     def test_unsatisfiable_request_names_every_refusal(self) -> None:
         """Fail with each candidate harness's reason when none can satisfy the request."""
         self.assert_refusal(
-            "--preset lean --max-turns 3 --model gpt-6.1-sol",
+            "--preset lean --max-turns 3 --model gpt-6.1-sol --effort high",
             "No harness can satisfy the request:\n"
             "  hax: takes no tool list but shell,read,write,edit, with or without subagent\n"
             "  pi: has no turn cap",
@@ -1024,8 +1099,8 @@ class TranslationTests(FakeHomeTestCase):
     def test_context_window_refused_by_claude_and_pi(self) -> None:
         """Refuse a context window on the harnesses lacking a per-run setting for it."""
         for command, harness in (
-            ("--model opus", "claude"),
-            ("--model gpt-6-luna --harness pi", "pi"),
+            ("--model opus --effort high", "claude"),
+            ("--model gpt-6-luna --effort high --harness pi", "pi"),
         ):
             with self.subTest(harness=harness):
                 self.assert_refusal(
@@ -1104,29 +1179,24 @@ class ProcessTests(FakeHomeTestCase):
         )
 
     def test_prompt_reaches_exec_harness_stdin(self) -> None:
-        """Feed the prompt given as arguments to an exec'd harness on its stdin."""
-        result = self.run_worker("--model haiku -- --tools -read --skills +task")
-        self.assertEqual(
-            (result.returncode, result.stdout, result.stderr),
-            (
-                0,
-                '--model\nhaiku\n--strict-mcp-config\n--settings\n{"outputStyle": "default"}\n--permission-mode\nbypassPermissions\n-p\n--tools -read --skills +task',
-                "",
-            ),
-        )
-
-    def test_piped_prompt_reaches_exec_harness_stdin(self) -> None:
-        """Feed the prompt read on stdin, when no argument gives one, to an exec'd harness on its stdin."""
-        prompt = "  first line\n--model second line\n"
-        result = self.run_worker("--model haiku", stdin=prompt)
-        self.assertEqual(
-            (result.returncode, result.stdout, result.stderr),
-            (
-                0,
-                f'--model\nhaiku\n--strict-mcp-config\n--settings\n{{"outputStyle": "default"}}\n--permission-mode\nbypassPermissions\n-p\n{prompt}',
-                "",
-            ),
-        )
+        """Feed the prompt, given as arguments or else read on stdin, to an exec'd harness on its stdin."""
+        piped = "  first line\n--model second line\n"
+        for args, stdin, prompt in (
+            ("-- --tools -read --skills +task", "", "--tools -read --skills +task"),
+            ("", piped, piped),
+        ):
+            with self.subTest(args=args):
+                result = self.run_worker(
+                    f"--model haiku --effort high {args}", stdin=stdin
+                )
+                self.assertEqual(
+                    (result.returncode, result.stdout, result.stderr),
+                    (
+                        0,
+                        f"--model\nhaiku\n--strict-mcp-config\n--settings\n{json.dumps(CLAUDE_SETTINGS)}\n--permission-mode\nbypassPermissions\n-p\n{prompt}",
+                        "",
+                    ),
+                )
 
     def test_dry_run_prints_command(self) -> None:
         """Print the harness command line, its variables first and its values quoted, instead of running it, and without waiting for a prompt."""
@@ -1136,12 +1206,12 @@ class ProcessTests(FakeHomeTestCase):
         self.addCleanup(os.close, write_end)
         for command, expected in (
             (
-                "--model gpt-6-luna --tools -subagent --system-prompt 'be brief'",
-                "HAX_NO_SUBAGENTS=1 HAX_SYSTEM_PROMPT='be brief' HAX_SYSTEM_PROMPT_APPEND='' hax --provider=codex --model=gpt-6-luna -p\n",
+                "--model gpt-6-luna --effort high --tools -subagent --system-prompt 'be brief'",
+                "HAX_NO_SUBAGENTS=1 HAX_SYSTEM_PROMPT='be brief' HAX_SYSTEM_PROMPT_APPEND='' hax --provider=codex --model=gpt-6-luna --effort=high -p\n",
             ),
             (
-                "--model haiku --no-system-prompt",
-                """claude --model haiku --strict-mcp-config --system-prompt '' --settings '{"outputStyle": "default"}' --permission-mode bypassPermissions -p\n""",
+                "--model haiku --effort high --no-system-prompt",
+                f"claude --model haiku --strict-mcp-config --system-prompt '' --settings {shlex.quote(json.dumps(CLAUDE_SETTINGS))} --permission-mode bypassPermissions -p\n",
             ),
         ):
             with self.subTest(command=command):
@@ -1151,18 +1221,19 @@ class ProcessTests(FakeHomeTestCase):
                     (0, expected, ""),
                 )
 
-    def test_help_preset_order(self) -> None:
-        """List the presets in the help as full, standard, read-only, lean, bare."""
+    def test_help_presets(self) -> None:
+        """List the presets in the help as full, standard, read-only, lean, bare, the first one adding no argument."""
         result = self.run_worker("--help")
         self.assertEqual(result.returncode, 0)
         self.assertIn("--preset {full,standard,read-only,lean,bare}", result.stdout)
+        self.assertIn("full (default): none\n", result.stdout)
 
     def test_hax_stderr_shown_only_on_failure(self) -> None:
         """Hide hax's stderr when it succeeds, and show it with its exit status when it fails."""
         for status, stderr in (("0", ""), ("3", "noise\n")):
             with self.subTest(status=status):
                 result = self.run_worker(
-                    "--preset bare --model gpt-6-luna -- hello",
+                    "--preset bare --model gpt-6-luna --effort high -- hello",
                     env={"FAKE_STATUS": status},
                 )
                 self.assertEqual(
@@ -1175,13 +1246,17 @@ class ProcessTests(FakeHomeTestCase):
         for signum in (signal.SIGKILL, signal.SIGTERM):
             with self.subTest(signal=signum.name):
                 (self.bin_dir / "hax").write_text(f"#!/bin/sh\nkill -{signum} $$\n")
-                result = self.run_worker("--preset bare --model gpt-6-luna")
+                result = self.run_worker(
+                    "--preset bare --model gpt-6-luna --effort high"
+                )
                 self.assertEqual((result.returncode, result.stderr), (-signum, ""))
 
     def test_hax_killed_with_launcher(self) -> None:
         """Kill hax when the launcher dies."""
         (self.bin_dir / "hax").write_text("#!/bin/sh\necho ready\nexec sleep 60\n")
-        with self.start_worker("--preset bare --model gpt-6-luna") as worker:
+        with self.start_worker(
+            "--preset bare --model gpt-6-luna --effort high"
+        ) as worker:
             assert worker.stdout is not None
             self.assertEqual(worker.stdout.readline(), "ready\n")
             worker.kill()
@@ -1195,12 +1270,16 @@ class ProcessTests(FakeHomeTestCase):
         """Drop the inherited hax variables overriding the request, and keep the others."""
         (self.bin_dir / "hax").write_text("#!/bin/sh\nenv | grep '^HAX_' | sort\n")
         result = self.run_worker(
-            "--model gpt-6-luna --tools -subagent",
+            "--model gpt-6-luna --effort high --tools -subagent",
             env={
                 "HAX_CONTEXT_LIMIT": "872000",
                 "HAX_MAX_TURNS": "3",
+                "HAX_NO_AGENTS_MD": "1",
+                "HAX_NO_SKILLS": "1",
+                "HAX_NO_TASKS": "1",
                 "HAX_PRESET": "parent",
                 "HAX_SYSTEM_PROMPT": "parent",
+                "HAX_SYSTEM_PROMPT_APPEND": "parent",
                 "HAX_TRACE": "1",
             },
         )
@@ -1217,7 +1296,9 @@ class ProcessTests(FakeHomeTestCase):
             "echo ready\n"
             "while :; do sleep 0.05; done\n"
         )
-        with self.start_worker("--preset bare --model gpt-6-luna") as worker:
+        with self.start_worker(
+            "--preset bare --model gpt-6-luna --effort high"
+        ) as worker:
             assert worker.stdout is not None
             self.assertEqual(worker.stdout.readline(), "ready\n")
             worker.send_signal(signal.SIGTERM)

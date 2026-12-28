@@ -532,8 +532,18 @@ def claude_project_slug(path: Path) -> str:
 
 def claude_env(config_dir: Path, store_holder: Path | None) -> dict[str, str]:
     """Build Claude's environment overrides."""
-    # put claude.json, its lock and its rename staging in the host-backed config dir
-    env = {"CLAUDE_CONFIG_DIR": str(config_dir)}
+    env = {
+        # put claude.json, its lock and its rename staging in the host-backed config dir
+        "CLAUDE_CONFIG_DIR": str(config_dir),
+        # undocumented variable skipping the prompt to trust the launch directory
+        "CLAUDE_CODE_SANDBOXED": "1",
+        # with SHELL unset, as in the sandbox, claude picks zsh over bash
+        "CLAUDE_CODE_SHELL": "/usr/bin/bash",
+        # the claude binary is mounted read-only
+        "DISABLE_AUTOUPDATER": "1",
+        # the claude binary may be outside the standard install locations
+        "DISABLE_INSTALLATION_CHECKS": "1",
+    }
     if store_holder is not None:
         # undocumented override sharing per-project memory across jj workspaces
         project = config_dir / "projects" / claude_project_slug(store_holder)
@@ -1200,6 +1210,8 @@ AGENTS: dict[str, AgentSpec] = {
             Mount(XDG_CONFIG_HOME / "pi", MountKind.BIND_RW, HOME / ".pi"),
             Mount(HOME / ".local/libexec/pi", MountKind.BIND_RO),
         ),
+        # no update check, model catalog refresh, or download of missing tools and packages
+        env={"PI_OFFLINE": "1"},
         provision_always=(Path("/usr/bin/pi"), HOME / ".local/libexec/pi/pi"),
     ),
 }
@@ -1316,7 +1328,6 @@ if __name__ == "__main__":
         # before the profile seeding, which would create the dir with nothing moved into it
         link_codex_auth(CODEX_AUTH_DIR)
     agents = apply_auth_profiles(provisioned, AGENT, args[1:])
-    launched_spec = agents[AGENT]
 
     # dirs shared with the host, keyed on the project and shared across a jj repo's workspaces
     exchange_dir: Path | None = None
@@ -1419,9 +1430,12 @@ if __name__ == "__main__":
         for env_k, env_v in os.environ.items()
         if (env_k in exact_names) or env_k.startswith(prefixes)
     }
+    agents_env = {
+        env_k: env_v for spec in agents.values() for env_k, env_v in spec.env.items()
+    }
     bwrap_args.append("--clearenv")
     # forwarded last: a host value overrides what the sandbox sets for the same variable
-    for env_k, env_v in (ENV_SET | PROXY_ENV | launched_spec.env | forwarded).items():
+    for env_k, env_v in (ENV_SET | PROXY_ENV | agents_env | forwarded).items():
         bwrap_args += ["--setenv", env_k, env_v]
 
     bwrap_args += [

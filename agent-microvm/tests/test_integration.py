@@ -210,10 +210,11 @@ def run_true_with_dropbear_shim(
     source = agent_microvm.current_artifacts()
     shebang, body = agent_microvm.guest_init_script().split("\n", 1)
     with (
-        tempfile.TemporaryDirectory() as cache_dir,
+        tempfile.TemporaryDirectory(dir="/tmp") as cache_dir,
         tempfile.TemporaryDirectory() as overlay_dir,
         unittest.mock.patch.dict(
-            os.environ, {"XDG_CACHE_HOME": cache_dir, "XDG_RUNTIME_DIR": cache_dir}
+            os.environ,
+            dict.fromkeys(("TMPDIR", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR"), cache_dir),
         ),
     ):
         target = agent_microvm.GuestArtifacts(
@@ -551,7 +552,7 @@ class MicrovmIntegrationTests(unittest.TestCase):
     ) -> Generator[tuple[subprocess.Popen[bytes], dict[int, str], Path]]:
         """Boot a VM idling in a guest command, yielding its launcher, VM processes and runtime directory, and kill them on exit."""
         with (
-            tempfile.TemporaryDirectory() as runtime_dir,
+            tempfile.TemporaryDirectory(dir="/tmp") as runtime_dir,
             subprocess.Popen(
                 [
                     sys.executable,
@@ -560,7 +561,8 @@ class MicrovmIntegrationTests(unittest.TestCase):
                     "-c",
                     "printf x; exec sleep 600",
                 ],
-                env=os.environ | {"XDG_RUNTIME_DIR": runtime_dir},
+                env=os.environ
+                | {"TMPDIR": runtime_dir, "XDG_RUNTIME_DIR": runtime_dir},
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,

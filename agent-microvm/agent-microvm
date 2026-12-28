@@ -1020,17 +1020,22 @@ def resolve_executable(name: str) -> Path:
     return Path(resolved)
 
 
-def create_runtime_paths() -> RuntimePaths:
-    """Create a transient directory for one VM session."""
-    parent = xdg_directory("XDG_RUNTIME_DIR", Path(tempfile.gettempdir()))
-    parent.mkdir(parents=True, exist_ok=True)
-    runtime_path = Path(tempfile.mkdtemp(prefix=RUNTIME_PREFIX, dir=parent)).resolve()
-    return RuntimePaths(
-        runtime_path=runtime_path,
-        passt_socket_path=runtime_path / "passt.sock",
-        passt_pid_path=runtime_path / "passt.pid",
-        console_log_path=runtime_path.with_name(f"{runtime_path.name}.log"),
-    )
+@contextlib.contextmanager
+def temporary_runtime_paths() -> Generator[RuntimePaths]:
+    """Create a directory for one VM session, deleted on exit."""
+    log_dir = xdg_directory("XDG_RUNTIME_DIR", Path(tempfile.gettempdir()))
+    log_dir.mkdir(parents=True, exist_ok=True)
+    # Not in XDG_RUNTIME_DIR: passt's upstream AppArmor profile forbids creating its
+    # socket and PID file under /run/user:
+    # https://passt.top/passt/tree/contrib/apparmor/usr.bin.passt
+    with tempfile.TemporaryDirectory(prefix=RUNTIME_PREFIX) as directory:
+        runtime_path = Path(directory).resolve()
+        yield RuntimePaths(
+            runtime_path=runtime_path,
+            passt_socket_path=runtime_path / "passt.sock",
+            passt_pid_path=runtime_path / "passt.pid",
+            console_log_path=log_dir / f"{runtime_path.name}.log",
+        )
 
 
 def create_ca_share(runtime_paths: RuntimePaths) -> VirtiofsShare:
@@ -1124,8 +1129,7 @@ def run_microvm(command: Sequence[str]) -> int:
     """Run a disposable QEMU microvm session."""
     artifacts = current_artifacts()
     workspace_path = Path.cwd().resolve()
-    runtime_paths = create_runtime_paths()
-    try:
+    with temporary_runtime_paths() as runtime_paths:
         passt_path = resolve_executable("passt")
         ssh_host_port = find_free_tcp_port()
         private_key_path, public_key = generate_ssh_keypair(runtime_paths.runtime_path)
@@ -1167,8 +1171,6 @@ def run_microvm(command: Sequence[str]) -> int:
             config=microvm_config,
             trace=BootTrace(),
         )
-    finally:
-        shutil.rmtree(runtime_paths.runtime_path)
 
 
 def print_commands(commands: Sequence[Sequence[str]]) -> None:

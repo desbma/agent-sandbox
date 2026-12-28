@@ -215,6 +215,20 @@ class MicrovmCommandTests(unittest.TestCase):
         self.assertNotIn("--dns-forward", command)
         self.assertNotIn("--dns-host", command)
 
+    def test_passt_files_are_outside_xdg_runtime_dir(self) -> None:
+        """Keep passt's files in the temporary directory, and the console log in the runtime directory."""
+        with (
+            tempfile.TemporaryDirectory() as runtime_dir,
+            unittest.mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": runtime_dir}),
+            agent_microvm.temporary_runtime_paths() as paths,
+        ):
+            self.assertEqual(
+                paths.runtime_path.parent, Path(tempfile.gettempdir()).resolve()
+            )
+            self.assertEqual(paths.passt_socket_path.parent, paths.runtime_path)
+            self.assertEqual(paths.passt_pid_path.parent, paths.runtime_path)
+            self.assertEqual(paths.console_log_path.parent, Path(runtime_dir).resolve())
+
     def test_ca_share_holds_only_the_host_ca_bundle(self) -> None:
         """Share a read-only copy of the host's CA bundle, or an empty directory when it sets none."""
         with tempfile.TemporaryDirectory() as directory:
@@ -229,15 +243,10 @@ class MicrovmCommandTests(unittest.TestCase):
             ):
                 with (
                     self.subTest(environment=environment),
-                    unittest.mock.patch.dict(
-                        os.environ,
-                        {"XDG_RUNTIME_DIR": directory, **environment},
-                        clear=True,
-                    ),
+                    unittest.mock.patch.dict(os.environ, environment, clear=True),
+                    agent_microvm.temporary_runtime_paths() as runtime_paths,
                 ):
-                    share = agent_microvm.create_ca_share(
-                        agent_microvm.create_runtime_paths()
-                    )
+                    share = agent_microvm.create_ca_share(runtime_paths)
                     self.assertTrue(share.readonly)
                     self.assertEqual(
                         {

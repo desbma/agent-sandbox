@@ -273,7 +273,7 @@ class ResolveMountsTests(unittest.TestCase):
 
     def test_orders_parents_before_children(self) -> None:
         """Sort mounts so a parent target precedes any nested one."""
-        child = launcher.Mount(Path("/a/b/c"), launcher.MountKind.BIND_RO)
+        child = launcher.Mount(Path("/a/b/c"), launcher.MountKind.BIND_RW)
         parent = launcher.Mount(Path("/a"), launcher.MountKind.BIND_RO)
 
         resolved = launcher.resolve_mounts([child, parent], Path("/cwd"))
@@ -332,7 +332,6 @@ class AgentSpecsTests(unittest.TestCase):
             {
                 name: [launcher.Mount(skill_dir, launcher.MountKind.BIND_RO, dst)]
                 for name, dst in {
-                    "amp": FAKE_HOME / ".config/agents/skills",
                     "claude": FAKE_HOME / ".claude/skills",
                     "codex": FAKE_HOME / ".agents/skills",
                     "hax": FAKE_HOME / ".agents/skills",
@@ -367,7 +366,6 @@ class AgentSpecsTests(unittest.TestCase):
         self.assertEqual(
             {name: spec.provision_always for name, spec in launcher.AGENTS.items()},
             {
-                "amp": (),
                 "claude": (),
                 "codex": (),
                 "hax": (Path("/usr/bin/hax"), FAKE_HOME / ".local/libexec/hax"),
@@ -410,7 +408,6 @@ class SessionTmpfsMountsTests(unittest.TestCase):
         self.assertEqual(
             {name: spec.session_dir for name, spec in launcher.AGENTS.items()},
             {
-                "amp": FAKE_HOME / ".local/share/amp/threads",
                 "claude": FAKE_HOME / ".claude/projects",
                 "codex": FAKE_HOME / ".codex/sessions",
                 "hax": FAKE_HOME / ".local/state/hax/sessions",
@@ -545,7 +542,6 @@ class AuthProfilesTests(TempDirTestCase):
         self.assertEqual(
             {name: spec.credentials for name, spec in launcher.AGENTS.items()},
             {
-                "amp": None,
                 "claude": launcher.Mount(
                     FAKE_CONFIG_HOME / "claude/.credentials.json",
                     launcher.MountKind.BIND_RW,
@@ -611,7 +607,6 @@ class AuthProfilesTests(TempDirTestCase):
         self.assertEqual(
             {name: spec.profile_files for name, spec in launcher.AGENTS.items()},
             {
-                "amp": (),
                 "claude": (
                     launcher.Mount(
                         FAKE_CONFIG_HOME / "claude/.claude.json",
@@ -750,7 +745,9 @@ class AuthProfilesTests(TempDirTestCase):
 
     def test_rejects_agent_without_credentials(self) -> None:
         """Fail when a profile is selected for an agent that keeps no credentials file."""
-        report = self.fail_report({"amp": launcher.AgentSpec()}, amp="pro")
+        report = self.fail_report(
+            {"bash": launcher.AgentSpec()}, launched_agent="bash", bash="pro"
+        )
 
         self.assertIn("does not support auth profiles", report)
 
@@ -759,7 +756,6 @@ class AuthProfilesTests(TempDirTestCase):
         self.assertEqual(
             {name: spec.login_args for name, spec in launcher.AGENTS.items()},
             {
-                "amp": None,
                 "claude": None,
                 "codex": ("login",),
                 "hax": None,

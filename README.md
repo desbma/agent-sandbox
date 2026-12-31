@@ -51,7 +51,7 @@ The sandbox and microVM scripts were preceded by experiments with different cont
 
 ### Features
 
-- Supported agents: [Amp](https://ampcode.com/), [Claude Code](https://claude.com/product/claude-code), [Codex CLI](https://developers.openai.com/codex/cli), [hax](https://usehax.dev/), [Pi](https://pi.dev/)
+- Supported agents: [Claude Code](https://claude.com/product/claude-code), [Codex CLI](https://developers.openai.com/codex/cli), [hax](https://usehax.dev/), [Pi](https://pi.dev/)
 - Startup overhead <150ms
 - Unshares **all** namespaces (cgroup, IPC, mount, network, PID, user, UTS)
 - Builds a filesystem tailored for the agent:

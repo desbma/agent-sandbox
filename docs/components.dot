@@ -52,7 +52,7 @@ digraph components {
 
     agent [shape=box, style="rounded,filled", penwidth=2.5, fillcolor="#e3ecfa", width=3.75, height=1.4,
       pos="200,300!",
-      label=<<font point-size="18"><b>coding agent</b></font><br/><br/>amp / claude / codex / hax / pi>]
+      label=<<font point-size="18"><b>coding agent</b></font><br/><br/>claude / codex / hax / pi>]
 
     node [shape=box, style=rounded, width=2.1, height=0.65]
     worker_claude [pos="525,385!", label=<<font face="DejaVu Sans Mono,monospace"><b>agent-worker</b></font><br/>claude>]

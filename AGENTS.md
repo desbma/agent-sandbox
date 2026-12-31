@@ -1,6 +1,6 @@
 # agent-sandbox
 
-Tooling to run coding agents (Claude Code, Codex, Amp, hax, pi) inside tight, disposable sandboxes on the host, without ever needing `sudo`:
+Tooling to run coding agents (Claude Code, Codex, hax, pi) inside tight, disposable sandboxes on the host, without ever needing `sudo`:
 
 - **`sandbox-coding-agent/`**: the default host boundary, a Bubblewrap launcher giving the agent a locked-down filesystem and its own network, cut off from host loopback. pasta must never spawn bwrap itself: it would close the memfds bwrap reads generated files from, and leave SIGUSR1 blocked in the sandbox.
 - **`agent-microvm/`**: an escalation path for tasks the sandbox denies (real root, mounting images, low-level networking, privileged services), booting a throwaway, root-capable microVM nested inside the sandbox, so everything stays doubly contained. It is packaged as a skill; see the [agent-microvm component](#agent-microvm-component) section.

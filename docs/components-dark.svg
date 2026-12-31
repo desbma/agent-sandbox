@@ -106,7 +106,7 @@
 <title>agent</title>
 <path fill="#1a273b" stroke="#f0f2f4" stroke-width="2.5" d="M436.37,-286.76C436.37,-286.76 190.37,-286.76 190.37,-286.76 184.37,-286.76 178.37,-280.76 178.37,-274.76 178.37,-274.76 178.37,-197.96 178.37,-197.96 178.37,-191.96 184.37,-185.96 190.37,-185.96 190.37,-185.96 436.37,-185.96 436.37,-185.96 442.37,-185.96 448.37,-191.96 448.37,-197.96 448.37,-197.96 448.37,-274.76 448.37,-274.76 448.37,-280.76 442.37,-286.76 436.37,-286.76"/>
 <text xml:space="preserve" text-anchor="start" x="248.12" y="-243.26" font-family="DejaVu Sans,sans-serif" font-weight="bold" font-size="18.00">coding agent</text>
-<text xml:space="preserve" text-anchor="start" x="208.37" y="-215.06" font-family="DejaVu Sans,sans-serif" font-size="14.00">amp / claude / codex / hax / pi</text>
+<text xml:space="preserve" text-anchor="start" x="230.5" y="-215.06" font-family="DejaVu Sans,sans-serif" font-size="14.00">claude / codex / hax / pi</text>
 </g>
 <!-- user&#45;&gt;agent -->
 <g id="edge7" class="edge">

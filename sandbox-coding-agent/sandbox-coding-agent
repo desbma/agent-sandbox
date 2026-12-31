@@ -1093,22 +1093,13 @@ EMPTY_PROFILE_FILE = "{}"
 # host dir holding codex's credentials files
 CODEX_AUTH_DIR = XDG_CONFIG_HOME / "codex/auth.d"
 
+# skills shared by all agents, where most of them read it
+SHARED_SKILLS_MOUNT = Mount(
+    XDG_CONFIG_HOME / "agents/skills", MountKind.BIND_RO, HOME / ".agents/skills"
+)
+
 # supported agents, and everything to provision them with
 AGENTS: dict[str, AgentSpec] = {
-    "amp": AgentSpec(
-        agents_md=HOME / ".config/amp/AGENTS.md",
-        session_dir=HOME / ".local/share/amp/threads",
-        mounts=(
-            Mount(XDG_CACHE_HOME / "amp", MountKind.BIND_RW, HOME / ".amp"),
-            Mount(
-                XDG_CONFIG_HOME / "agents/skills",
-                MountKind.BIND_RO,
-                HOME / ".config/agents/skills",
-            ),
-            Mount(XDG_CONFIG_HOME / "amp", MountKind.BIND_RW, HOME / ".config/amp"),
-            Mount(XDG_DATA_HOME / "amp", MountKind.BIND_RW, HOME / ".local/share/amp"),
-        ),
-    ),
     "claude": AgentSpec(
         agents_md=HOME / ".claude/CLAUDE.md",
         session_dir=HOME / ".claude/projects",
@@ -1127,11 +1118,7 @@ AGENTS: dict[str, AgentSpec] = {
             ),
         ),
         mounts=(
-            Mount(
-                XDG_CONFIG_HOME / "agents/skills",
-                MountKind.BIND_RO,
-                HOME / ".claude/skills",
-            ),
+            dataclasses.replace(SHARED_SKILLS_MOUNT, dst=HOME / ".claude/skills"),
             Mount(XDG_CONFIG_HOME / "claude", MountKind.BIND_RW, HOME / ".claude"),
             Mount(Path("/opt/claude-code"), MountKind.BIND_RO),
         ),
@@ -1150,11 +1137,7 @@ AGENTS: dict[str, AgentSpec] = {
         # codex rejects empty credentials instead of treating them as logged out
         login_args=("login",),
         mounts=(
-            Mount(
-                XDG_CONFIG_HOME / "agents/skills",
-                MountKind.BIND_RO,
-                HOME / ".agents/skills",
-            ),
+            SHARED_SKILLS_MOUNT,
             Mount(XDG_CONFIG_HOME / "codex", MountKind.BIND_RW, HOME / ".codex"),
             Mount(HOME / ".local/libexec/codex-code-mode-host", MountKind.BIND_RO),
         ),
@@ -1178,11 +1161,7 @@ AGENTS: dict[str, AgentSpec] = {
             dirs=("sessions",),
         ),
         mounts=(
-            Mount(
-                XDG_CONFIG_HOME / "agents/skills",
-                MountKind.BIND_RO,
-                HOME / ".agents/skills",
-            ),
+            SHARED_SKILLS_MOUNT,
             Mount(XDG_CACHE_HOME / "hax", MountKind.BIND_RW, HOME / ".cache/hax"),
             Mount(XDG_CONFIG_HOME / "hax", MountKind.BIND_RW, HOME / ".config/hax"),
             Mount(
@@ -1202,11 +1181,7 @@ AGENTS: dict[str, AgentSpec] = {
             HOME / ".pi/agent/auth.json",
         ),
         mounts=(
-            Mount(
-                XDG_CONFIG_HOME / "agents/skills",
-                MountKind.BIND_RO,
-                HOME / ".agents/skills",
-            ),
+            SHARED_SKILLS_MOUNT,
             Mount(XDG_CONFIG_HOME / "pi", MountKind.BIND_RW, HOME / ".pi"),
             Mount(HOME / ".local/libexec/pi", MountKind.BIND_RO),
         ),

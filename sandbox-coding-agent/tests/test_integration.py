@@ -1704,38 +1704,6 @@ class AgentSpecificTests(SandboxTestCase):
 
         self.assertEqual(report["agents_md_exists"], True)
 
-    def test_amp_dirs_round_trip(self) -> None:
-        """Expose the amp state and config dirs read-write at their locations."""
-        report = self.run_probe(
-            [
-                Op("state_write", OpKind.WRITE, self.fixture.home / ".amp/state.txt"),
-                Op(
-                    "config_write",
-                    OpKind.WRITE,
-                    self.fixture.home / ".config/amp/conf.txt",
-                ),
-                Op(
-                    "agents_md",
-                    OpKind.READ,
-                    self.fixture.home / ".config/amp/AGENTS.md",
-                ),
-            ],
-            agent="amp",
-        )
-
-        self.assertEqual(report["state_write"], "ok")
-        self.assertEqual(report["config_write"], "ok")
-        self.assertIn("## Sandbox environment", self.report_str(report, "agents_md"))
-        self.assertEqual(
-            (self.fixture.cache_home / "amp/state.txt").read_text(), "canary"
-        )
-        self.assertEqual(
-            (self.fixture.config_home / "amp/conf.txt").read_text(), "canary"
-        )
-        # the generated content lives in a memfd; only the empty file bwrap
-        # created as mount point leaks to the bind-mounted host config dir
-        self.assertEqual((self.fixture.config_home / "amp/AGENTS.md").read_text(), "")
-
     def test_hax_dirs_round_trip(self) -> None:
         """Expose the hax config, state and cache dirs read-write at their locations."""
         report = self.run_probe(
@@ -1778,6 +1746,9 @@ class AgentSpecificTests(SandboxTestCase):
         self.assertEqual(
             (self.fixture.cache_home / "hax/catalog.json").read_text(), "canary"
         )
+        # the generated content lives in a memfd; only the empty file bwrap
+        # created as mount point leaks to the bind-mounted host config dir
+        self.assertEqual((self.fixture.config_home / "hax/AGENTS.md").read_text(), "")
 
     def test_hax_auth_profile_swaps_credentials(self) -> None:
         """Link the hax credentials to the profile's, leaving the default ones alone."""
@@ -1888,19 +1859,21 @@ class AgentSpecificTests(SandboxTestCase):
         self.assertEqual(report["link"], str(HAX_PROFILE_STATE_DIR / "auth-pro.json"))
 
     def test_launch_inside_skill_dir_stays_writable(self) -> None:
-        """Keep the launch dir writable when it is the agent's read-only skill dir."""
+        """Keep the launch dir writable over a read-only mount of it or of its parent."""
         (self.fixture.config_home / "agents/skills").mkdir(parents=True)
-        cwd = self.fixture.home / ".config/agents/skills"
-        cwd.mkdir(parents=True)
+        for skill_dir in (".agents/skills", ".config/agents/skills"):
+            with self.subTest(skill_dir=skill_dir):
+                cwd = self.fixture.home / skill_dir
+                cwd.mkdir(parents=True)
 
-        report = self.run_probe(
-            [Op("write", OpKind.WRITE, cwd / "new-skill.txt")],
-            agent="amp",
-            cwd=cwd,
-        )
+                report = self.run_probe(
+                    [Op("write", OpKind.WRITE, cwd / "new-skill.txt")],
+                    agent="pi",
+                    cwd=cwd,
+                )
 
-        self.assertEqual(report["write"], "ok")
-        self.assertEqual((cwd / "new-skill.txt").read_text(), "canary")
+                self.assertEqual(report["write"], "ok")
+                self.assertEqual((cwd / "new-skill.txt").read_text(), "canary")
 
     def test_first_launch_creates_missing_agent_dirs(self) -> None:
         """Create missing read-write mount sources on the host at first launch."""
@@ -1925,10 +1898,6 @@ class ScratchModeTests(SandboxTestCase):
     def session_dirs(self) -> dict[str, tuple[Path, Path]]:
         """Map each supported agent to its host and sandbox session directories."""
         return {
-            "amp": (
-                self.fixture.data_home / "amp/threads",
-                self.fixture.home / ".local/share/amp/threads",
-            ),
             "claude": (self.host_sessions, self.sandbox_sessions),
             "codex": (
                 self.fixture.config_home / "codex/sessions",
@@ -1957,19 +1926,29 @@ class ScratchModeTests(SandboxTestCase):
             Op("write", OpKind.WRITE, sandbox_dir / "new.jsonl"),
         ]
 
+    def assert_sessions_isolated(
+        self, owner: str, *, launched: str, extra_env: dict[str, str] | None = None
+    ) -> None:
+        """Assert a scratch launch shows owner an empty session dir and keeps its writes off the host."""
+        host_dir, sandbox_dir = self.session_dirs()[owner]
+        self.plant_host_session(host_dir)
+
+        report = self.run_probe(
+            self.session_ops(sandbox_dir),
+            agent=launched,
+            extra_env=extra_env,
+            cwd=self.tmp_project,
+        )
+
+        self.assertEqual(report["entries"], [])
+        self.assertEqual(report["write"], "ok")
+        self.assertEqual([p.name for p in host_dir.iterdir()], ["old.jsonl"])
+
     def test_session_dir_hides_host_history_and_discards_writes(self) -> None:
         """Empty the agent's session dir and keep its writes off the host."""
-        for agent, (host_dir, sandbox_dir) in self.session_dirs().items():
+        for agent in self.session_dirs():
             with self.subTest(agent=agent):
-                self.plant_host_session(host_dir)
-
-                report = self.run_probe(
-                    self.session_ops(sandbox_dir), agent=agent, cwd=self.tmp_project
-                )
-
-                self.assertEqual(report["entries"], [])
-                self.assertEqual(report["write"], "ok")
-                self.assertEqual([p.name for p in host_dir.iterdir()], ["old.jsonl"])
+                self.assert_sessions_isolated(agent, launched=agent)
 
     def test_session_dir_mounted_when_absent_from_host(self) -> None:
         """Mount the session tmpfs even when the host has no session dir yet."""
@@ -1989,32 +1968,14 @@ class ScratchModeTests(SandboxTestCase):
     def test_extra_agent_session_dir_isolated(self) -> None:
         """Hide the session history of an always-provisioned extra agent too."""
         self.make_executable(self.fixture.home / ".local/libexec/pi/pi")
-        host_dir, sandbox_dir = self.session_dirs()["pi"]
-        self.plant_host_session(host_dir)
 
-        report = self.run_probe(
-            self.session_ops(sandbox_dir), agent="claude", cwd=self.tmp_project
-        )
-
-        self.assertEqual(report["entries"], [])
-        self.assertEqual(report["write"], "ok")
-        self.assertEqual([p.name for p in host_dir.iterdir()], ["old.jsonl"])
+        self.assert_sessions_isolated("pi", launched="claude")
 
     def test_hax_auth_profile_session_dir_isolated(self) -> None:
         """Hide the session history of a hax profile launch too."""
-        host_dir, sandbox_dir = self.session_dirs()["hax"]
-        self.plant_host_session(host_dir)
-
-        report = self.run_probe(
-            self.session_ops(sandbox_dir),
-            agent="hax",
-            extra_env={"SANDBOX_AGENT_HAX_AUTH": "pro"},
-            cwd=self.tmp_project,
+        self.assert_sessions_isolated(
+            "hax", launched="hax", extra_env={"SANDBOX_AGENT_HAX_AUTH": "pro"}
         )
-
-        self.assertEqual(report["entries"], [])
-        self.assertEqual(report["write"], "ok")
-        self.assertEqual([p.name for p in host_dir.iterdir()], ["old.jsonl"])
 
     def test_session_dir_advertised_as_tmpfs(self) -> None:
         """List the session dir among the tmpfs mounts of the generated instructions."""
